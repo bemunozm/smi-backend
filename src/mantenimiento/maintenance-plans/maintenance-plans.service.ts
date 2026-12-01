@@ -32,6 +32,7 @@ import {
 } from '../../change-log/change-log.service';
 import {
   computeMaintenanceStatus,
+  planItemsForStatus,
   type MaintenanceAnchor,
   type MaintenanceStatus,
   type NextMaintenance,
@@ -47,6 +48,7 @@ import {
   notaLecturaHistorica,
   observacionesHistorica,
   origenDetalleHistorica,
+  PAUTA_ORIGEN_PREFIX,
   tienePreventivaAbierta,
 } from './maintenance-anchors';
 import {
@@ -161,21 +163,6 @@ function contadorDe(e: EquipoParaPauta): {
   return e.controlUnit === 'KM'
     ? { unit: 'km', counter: e.currentMileage }
     : { unit: 'h', counter: e.currentHourmeter };
-}
-
-function filas(plan: PlanConFilas | null): PlanItemForStatus[] {
-  return [...(plan?.items ?? [])]
-    .sort((a, b) => a.position - b.position)
-    .map((i) => ({
-      id: i.id,
-      kind: i.kind,
-      description: i.description,
-      quantity: i.quantity,
-      unit: i.unit,
-      partNumber: i.partNumber,
-      inventoryItemId: i.inventoryItemId,
-      milestones: [...i.milestones].sort((a, b) => a - b),
-    }));
 }
 
 const fmt = (n: number) => n.toLocaleString('es-CL');
@@ -316,7 +303,7 @@ export class MaintenancePlansService implements OnModuleInit, OnModuleDestroy {
             {
               milestones: plan.milestones,
               initialMilestone: plan.initialMilestone,
-              items: filas(plan),
+              items: planItemsForStatus(plan),
             },
             counter,
             anclas.get(equipo.id) ?? null,
@@ -397,7 +384,7 @@ export class MaintenancePlansService implements OnModuleInit, OnModuleDestroy {
               milestones: plan.milestones,
               initialMilestone: plan.initialMilestone,
               alertBefore: plan.alertBefore,
-              items: filas(plan),
+              items: planItemsForStatus(plan),
             }
           : null,
         planAnchor: anclasPauta.get(equipo.id) ?? null,
@@ -671,10 +658,15 @@ export class MaintenancePlansService implements OnModuleInit, OnModuleDestroy {
         'Solo una mantención preventiva cuenta para la pauta.',
       );
     }
-    // La orden del taller lleva su hito y vuelta (`pautaMilestone`/
+    // La orden del aviso lleva su hito y vuelta (`pautaMilestone`/
     // `pautaCycle`): con otro hito en los registros, la reparación de
-    // `checkAlert` volvería a escribir los del hito de la orden.
-    if (cambiaHito && orden && !historica) {
+    // `checkAlert` volvería a escribir los del hito de la orden. Una
+    // PREVENTIVA hecha a mano por el taller no la busca esa reparación (no
+    // lleva el «Pauta: …» del aviso) y su hito se supuso al cerrarla (el
+    // próximo de la pizarra): se corrige, y la orden pasa al hito nuevo.
+    const delAviso =
+      orden?.origenDetalle?.startsWith(PAUTA_ORIGEN_PREFIX) ?? false;
+    if (cambiaHito && orden && !historica && delAviso) {
       throw hitoDelTaller();
     }
     let nuevoHito: {
@@ -887,6 +879,13 @@ export class MaintenancePlansService implements OnModuleInit, OnModuleDestroy {
 
         if (orden) {
           const datosOrden: Prisma.OrdenTrabajoUpdateInput = {
+            // La orden del taller (la manual) sigue al hito de sus registros.
+            ...(nuevoHito && !historica
+              ? {
+                  pautaCycle: nuevoHito.cycle,
+                  pautaMilestone: nuevoHito.milestone,
+                }
+              : {}),
             ...(titulo ? { titulo } : {}),
             ...(tipo ? { tipo } : {}),
             ...(cambianObservaciones
@@ -1006,7 +1005,7 @@ export class MaintenancePlansService implements OnModuleInit, OnModuleDestroy {
     if (!plan || plan.alertBefore == null) return null;
     const equipo = await this.equipo(equipmentId);
     const { unit, counter } = contadorDe(equipo);
-    const items = filas(plan);
+    const items = planItemsForStatus(plan);
     const { next, estimated } = computeMaintenanceStatus(
       {
         milestones: plan.milestones,
@@ -1213,7 +1212,7 @@ export class MaintenancePlansService implements OnModuleInit, OnModuleDestroy {
       where: { equipmentId },
       include: { items: true },
     });
-    const items = filas(plan);
+    const items = planItemsForStatus(plan);
     const milestones = [...(plan?.milestones ?? [])].sort((a, b) => a - b);
     const cycleLength = milestones[milestones.length - 1] ?? null;
     const { enCurso, base } = plan
@@ -1338,7 +1337,7 @@ export class MaintenancePlansService implements OnModuleInit, OnModuleDestroy {
     const columnas = cycleColumns({
       milestones: plan.milestones,
       initialMilestone: plan.initialMilestone,
-      items: filas(plan),
+      items: planItemsForStatus(plan),
       records: registros,
       cycle: dto.cycle,
       counter,
@@ -1456,7 +1455,7 @@ export class MaintenancePlansService implements OnModuleInit, OnModuleDestroy {
     anchor: MaintenanceAnchor | null,
   ): MaintenancePlanView {
     const { unit, counter } = contadorDe(equipo);
-    const items = filas(plan);
+    const items = planItemsForStatus(plan);
     const planVista = plan
       ? {
           milestones: [...plan.milestones].sort((a, b) => a - b),
@@ -1589,7 +1588,9 @@ export class MaintenancePlansService implements OnModuleInit, OnModuleDestroy {
       });
     }
 
-    const antes = new Map(filas(actual).map((f) => [f.description, f]));
+    const antes = new Map(
+      planItemsForStatus(actual).map((f) => [f.description, f]),
+    );
     const despues = new Map(nueva.items.map((f) => [f.description, f]));
     for (const [desc, f] of despues) {
       const previa = antes.get(desc);

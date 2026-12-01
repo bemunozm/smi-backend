@@ -39,13 +39,19 @@ import { resolveAsignadosMap } from './common/asignado.util';
 import { IntervencionesService } from './intervenciones.service';
 import { currentCycle } from './maintenance-plans/maintenance-cycle';
 import {
+  computeMaintenanceStatus,
+  planItemsForStatus,
+} from './maintenance-plans/maintenance-plan-status';
+import {
   assertLecturaNoBajaDeAnterior,
   assertLecturaNoSuperaActual,
+  ESTADOS_ABIERTOS,
   LIGHT_SERVICE_RECORD_KIND,
   loadLightAnchors,
   loadPlanAnchors,
   notaLecturaHistorica,
   origenDetalleHistorica,
+  PAUTA_ORIGEN_PREFIX,
 } from './maintenance-plans/maintenance-anchors';
 import {
   LIGHT_SERVICE_INTERVAL_KM,
@@ -128,6 +134,11 @@ type Db = Prisma.TransactionClient | PrismaService;
  * Lo que el cierre de una orden escribe como ancla: los registros del hito de
  * la pauta o el servicio de un liviano sin pauta, con la lectura a usar (la
  * informada o, sin ella, la actual del equipo).
+ *
+ * `manual`: la orden PREVENTIVA hecha a mano (sin hito de la pauta) que cuenta
+ * como la próxima mantención — en la pauta, el hito que se le asigna y las
+ * operaciones de ese hito (sus tareas no están atadas a la pauta); en ambos,
+ * las órdenes de pauta o de servicio abiertas que reemplaza y se cancelan.
  */
 type CierreLectura =
   | {
@@ -136,8 +147,26 @@ type CierreLectura =
       cycle: number;
       milestone: number;
       lectura: number | null;
+      manual?: {
+        items: { id: string; description: string; kind: string }[];
+        reemplazadas: OrdenReemplazada[];
+      };
     }
-  | { tipo: 'LIVIANO'; equipmentId: string; lectura: number | null };
+  | {
+      tipo: 'LIVIANO';
+      equipmentId: string;
+      lectura: number | null;
+      manual?: { reemplazadas: OrdenReemplazada[] };
+    }
+  /**
+   * El último cambio del equipo lo escribió OTRA orden que se completó después
+   * de crear esta manual: esa mantención ya está contada (ver
+   * `cerradaDespuesDe`). No mueve el ancla ni cancela nada; el cierre sigue.
+   */
+  | { tipo: 'YA_REGISTRADA' };
+
+/** La orden del aviso (pauta o servicio de liviano) que reemplaza una manual. */
+type OrdenReemplazada = { id: string; origenDetalle: string | null };
 
 /** Opciones de la transacción de `finalizar` (ver el comentario de uso). */
 const FINALIZAR_TX_OPTIONS = { maxWait: 5_000, timeout: 15_000 };
@@ -441,6 +470,8 @@ export class OrdenesService {
           equipoId: equipment.internalCode,
           titulo: dto.titulo,
           estado: EstadoOT.COMPLETADA,
+          // Nace completada: su cierre es su registro (no la fecha declarada).
+          completedAt: new Date(),
           tipo: dto.tipo ?? TipoOT.PREVENTIVA,
           origen: OrigenOT.MANUAL,
           origenDetalle: origenDetalleHistorica(dto.observaciones),
@@ -844,6 +875,18 @@ export class OrdenesService {
   ): Promise<SelectedOrden> {
     const { ordenAnterior, vigente, data, equipo, editor } = cambio;
 
+    // Una cancelada es historial: completarla revive, p. ej., la orden de la
+    // pauta que reemplazó una preventiva manual y volvería a escribir su hito
+    // (el último cambio podría ir hacia atrás).
+    if (
+      data.estado === EstadoOT.COMPLETADA &&
+      vigente.estado === EstadoOT.CANCELADA
+    ) {
+      throw new ConflictException(
+        'La operación está cancelada: no se puede finalizar.',
+      );
+    }
+
     if (
       data.estado === EstadoOT.COMPLETADA &&
       vigente.estado !== EstadoOT.COMPLETADA
@@ -856,10 +899,23 @@ export class OrdenesService {
       );
     }
 
+    // La fecha de cierre se escribe SOLO en el cruce a COMPLETADA (ver
+    // `completedAt`); si la orden sale de COMPLETADA, vuelve a nulo.
+    const completedAt =
+      data.estado === EstadoOT.COMPLETADA &&
+      vigente.estado !== EstadoOT.COMPLETADA
+        ? new Date()
+        : data.estado !== undefined &&
+            data.estado !== EstadoOT.COMPLETADA &&
+            vigente.estado === EstadoOT.COMPLETADA
+          ? null
+          : undefined;
+
     const actualizada = await tx.ordenTrabajo.update({
       where: { id: ordenAnterior.id },
       data: {
         estado: data.estado,
+        ...(completedAt !== undefined ? { completedAt } : {}),
         asignadoAId:
           data.asignadoAId ??
           (vigente.asignadoAId == null &&
@@ -925,6 +981,7 @@ export class OrdenesService {
         this.prisma,
         aRegistrar,
         opciones.lecturaMantencion,
+        { incluirManual: false },
       ))
     ) {
       throw new BadRequestException(
@@ -950,11 +1007,14 @@ export class OrdenesService {
 
     await this.prisma.$transaction(async (tx) => {
       if (registrar) {
+        // Solo las que el sistema volvería a crear: una manual borrada no
+        // vuelve, y la que se hizo se registra finalizándola.
         await this.aplicarLecturaCierre(
           tx,
           aRegistrar,
           opciones.lecturaMantencion,
           editor,
+          { incluirManual: false },
         );
       }
       if (orden.hallazgoId) {
@@ -1117,6 +1177,15 @@ export class OrdenesService {
       );
     }
     const ordenAnterior = await this.findOrdenOrThrow(ordenId);
+    // Una orden cancelada es historial: una marca tardía (p. ej. sincronizada
+    // desde un teléfono offline) no puede revivirla ni, en una orden de la
+    // pauta que reemplazó una manual, volver a escribir su hito y mover el
+    // último cambio hacia atrás.
+    if (ordenAnterior.estado === EstadoOT.CANCELADA) {
+      throw new ConflictException(
+        'La operación está cancelada: ya no se pueden marcar sus tareas.',
+      );
+    }
 
     const insumos = dto.insumos ?? [];
     if (insumos.length > 0 && !dto.branchId) {
@@ -1218,6 +1287,9 @@ export class OrdenesService {
               where: { id: ordenId },
               data: {
                 estado: nuevoEstado,
+                ...(nuevoEstado === EstadoOT.COMPLETADA
+                  ? { completedAt: new Date() }
+                  : {}),
                 // Sin nadie asignado, el responsable es quien trabajó la orden.
                 ...(ordenAnterior.asignadoAId == null
                   ? { asignadoAId: editor.id }
@@ -1298,17 +1370,33 @@ export class OrdenesService {
    * (y se crean los de las tareas sin marcar: un hito cuenta como hecho
    * aunque no se hayan marcado todas sus operaciones); en la de servicio de
    * un liviano sin pauta se crea su registro SERVICIO.
+   *
+   * Una PREVENTIVA hecha a mano (sin hito de la pauta) cuenta como la próxima
+   * mantención (ver `resolverLecturaCierre`): se registra como si fuera la
+   * orden de ese hito —o el servicio del liviano—, queda con el hito y la
+   * vuelta como una orden de pauta y la orden del aviso abierta que
+   * reemplaza se cancela.
+   *
    * Cualquier otra orden no mueve el ancla (no se sabe a qué hito
    * corresponde) y la lectura se ignora. Va en la transacción del cierre.
+   * `incluirManual: false` (eliminar «ya hecha») no cuenta las manuales.
    */
   private async aplicarLecturaCierre(
     tx: Prisma.TransactionClient,
     orden: SelectedOrden,
     lectura: number | undefined,
     editor: Editor,
+    opciones: { incluirManual?: boolean } = {},
   ): Promise<void> {
-    const cierre = await this.resolverLecturaCierre(tx, orden, lectura);
+    const cierre = await this.resolverLecturaCierre(
+      tx,
+      orden,
+      lectura,
+      opciones,
+    );
     if (!cierre) return;
+
+    if (cierre.tipo === 'YA_REGISTRADA') return;
 
     if (cierre.tipo === 'LIVIANO') {
       // Sin kilometraje el registro no serviría de ancla y gastaría un número
@@ -1321,6 +1409,7 @@ export class OrdenesService {
         editor,
         ordenId: orden.id,
       });
+      await this.cancelarReemplazadas(tx, cierre.manual?.reemplazadas, orden);
       return;
     }
 
@@ -1328,36 +1417,26 @@ export class OrdenesService {
     // sus operaciones igual quedan hechas en el hito (sin marcar las tareas).
     // Las que ya tienen registro no se tocan (`skipDuplicates` sobre la
     // única `planItemId_cycle_milestone`); las de una operación borrada de
-    // la pauta no se registran.
-    const planItemIds = [
-      ...new Set(
-        orden.tareas
-          .map((t) => t.planItemId)
-          .filter((planItemId): planItemId is string => planItemId != null),
-      ),
-    ];
-    if (planItemIds.length > 0) {
-      const items = await tx.maintenancePlanItem.findMany({
-        where: { id: { in: planItemIds } },
-        select: { id: true, description: true, kind: true },
+    // la pauta no se registran. Las tareas de una orden manual no están
+    // atadas a la pauta: cuentan las operaciones de la pauta en ese hito.
+    const items =
+      cierre.manual?.items ?? (await this.operacionesDeLaOrden(tx, orden));
+    if (items.length > 0) {
+      await tx.maintenanceRecord.createMany({
+        data: items.map((item) => ({
+          equipmentId: cierre.equipmentId,
+          planItemId: item.id,
+          cycle: cierre.cycle,
+          milestone: cierre.milestone,
+          description: item.description,
+          kind: item.kind,
+          counterAt: cierre.lectura,
+          doneById: editor.id,
+          doneByName: editor.name,
+          ordenId: orden.id,
+        })),
+        skipDuplicates: true,
       });
-      if (items.length > 0) {
-        await tx.maintenanceRecord.createMany({
-          data: items.map((item) => ({
-            equipmentId: cierre.equipmentId,
-            planItemId: item.id,
-            cycle: cierre.cycle,
-            milestone: cierre.milestone,
-            description: item.description,
-            kind: item.kind,
-            counterAt: cierre.lectura,
-            doneById: editor.id,
-            doneByName: editor.name,
-            ordenId: orden.id,
-          })),
-          skipDuplicates: true,
-        });
-      }
     }
 
     // `equipoId` de la OT es el que usó `syncRegistroCiclo` al marcar; el id
@@ -1377,6 +1456,91 @@ export class OrdenesService {
         ordenId: orden.id,
       },
     });
+
+    if (cierre.manual) {
+      // Desde acá la orden manual es la de ese hito: la pizarra la corrige
+      // («Editar último cambio») como una orden de la pauta.
+      await tx.ordenTrabajo.update({
+        where: { id: orden.id },
+        data: { pautaCycle: cierre.cycle, pautaMilestone: cierre.milestone },
+      });
+      await this.cancelarReemplazadas(tx, cierre.manual.reemplazadas, orden);
+    }
+  }
+
+  /** Las operaciones de la pauta a las que están atadas las tareas de la orden. */
+  private async operacionesDeLaOrden(
+    tx: Prisma.TransactionClient,
+    orden: SelectedOrden,
+  ): Promise<{ id: string; description: string; kind: string }[]> {
+    const planItemIds = [
+      ...new Set(
+        orden.tareas
+          .map((t) => t.planItemId)
+          .filter((planItemId): planItemId is string => planItemId != null),
+      ),
+    ];
+    if (planItemIds.length === 0) return [];
+    return tx.maintenancePlanItem.findMany({
+      where: { id: { in: planItemIds } },
+      select: { id: true, description: true, kind: true },
+    });
+  }
+
+  /**
+   * Las órdenes del aviso (de la pauta o del servicio del liviano) que la
+   * orden manual reemplazó: la mantención ya quedó registrada, así que salen
+   * del tablero del taller como CANCELADAS, diciendo con qué orden se hizo.
+   * Solo si siguen abiertas: el reintento de un cierre no las vuelve a tocar.
+   */
+  private async cancelarReemplazadas(
+    tx: Prisma.TransactionClient,
+    reemplazadas: OrdenReemplazada[] | undefined,
+    manual: SelectedOrden,
+  ): Promise<void> {
+    const motivo = `Cancelada: la mantención se registró con la orden «${manual.titulo}»`;
+    for (const reemplazada of reemplazadas ?? []) {
+      await tx.ordenTrabajo.updateMany({
+        where: { id: reemplazada.id, estado: { in: ESTADOS_ABIERTOS } },
+        data: {
+          estado: EstadoOT.CANCELADA,
+          origenDetalle: reemplazada.origenDetalle
+            ? `${reemplazada.origenDetalle} — ${motivo}`
+            : motivo,
+        },
+      });
+      this.logger.log(
+        `Orden ${reemplazada.id} cancelada: la reemplazó la orden manual ${manual.id}`,
+      );
+    }
+  }
+
+  /**
+   * El último cambio lo escribió OTRA orden que se completó después de crear
+   * la manual `manual`: esa mantención ya está contada y la manual no puede
+   * contarla otra vez (dos órdenes para el mismo trabajo, o la del aviso
+   * finalizada mientras la manual seguía abierta).
+   *
+   * No sirve el `doneAt` del registro: lo renuevan una marca de la grilla o
+   * «Editar último cambio» (y la mantención anterior lo guarda a mediodía).
+   * Ni el `updatedAt` de la orden: lo renuevan el renombre del código del
+   * equipo, un título o un reintento. Se usa `completedAt`, escrita solo al
+   * completarla. Sin orden (marcas de la grilla), con la orden sin completar
+   * (una de la pauta a medio marcar) o sin fecha de cierre no frena.
+   */
+  private async cerradaDespuesDe(
+    db: Db,
+    ordenId: string | null | undefined,
+    manual: SelectedOrden,
+  ): Promise<boolean> {
+    if (!ordenId || ordenId === manual.id) return false;
+    const otra = await db.ordenTrabajo.findUnique({
+      where: { id: ordenId },
+      select: { estado: true, completedAt: true },
+    });
+    if (!otra || otra.estado !== EstadoOT.COMPLETADA) return false;
+    if (!otra.completedAt) return false;
+    return otra.completedAt > manual.createdAt;
   }
 
   /**
@@ -1384,26 +1548,51 @@ export class OrdenesService {
    * nada: si la lectura informada no vale, responde 400. La misma lectura
    * da siempre la misma respuesta (el reintento offline no cambia de suerte).
    * Null = la orden no mueve el ancla.
+   *
+   * Una PREVENTIVA hecha a mano (sin hito de la pauta, ni servicio de
+   * liviano) cuenta como la próxima mantención del equipo (decisión del
+   * cliente, 01/12/2026: el taller las crea a mano y la pizarra seguía
+   * mostrando la mantención pendiente):
+   * - Con pauta, el próximo hito que muestra la pizarra
+   *   (`computeMaintenanceStatus` desde el último cambio; sin él, con la
+   *   lectura de la mantención). Una orden de la pauta abierta presta su hito
+   *   solo si es ese o el del último cambio (tareas ya marcadas). Todas las
+   *   órdenes de la pauta abiertas del equipo se cancelan.
+   * - Liviano en km sin pauta, su servicio (y se cancelan las órdenes de
+   *   servicio abiertas).
+   * - Si el último cambio lo escribió otra orden completada después de crear
+   *   la manual, esa mantención ya está contada: no mueve el ancla ni cancela.
+   * - Cualquier otro equipo, como antes: no mueve nada.
    */
   private async resolverLecturaCierre(
     db: Db,
     orden: SelectedOrden,
     lectura: number | undefined,
+    opciones: { incluirManual?: boolean } = {},
   ): Promise<CierreLectura | null> {
-    const pauta =
+    const pautaPropia =
       orden.pautaCycle != null && orden.pautaMilestone != null
         ? { cycle: orden.pautaCycle, milestone: orden.pautaMilestone }
         : null;
     const servicioLiviano =
-      !pauta &&
+      !pautaPropia &&
       orden.origen === OrigenOT.PREVENTIVO &&
       orden.tipo === TipoOT.PREVENTIVA &&
       (orden.origenDetalle?.startsWith(LIGHT_SERVICE_ORIGEN_PREFIX) ?? false);
-    if (!pauta && !servicioLiviano) return null;
+    const manual =
+      (opciones.incluirManual ?? true) &&
+      !pautaPropia &&
+      !servicioLiviano &&
+      orden.tipo === TipoOT.PREVENTIVA &&
+      // Una orden de la pauta anterior al hito estructurado solo lo tiene en
+      // el texto («Pauta: 250 h · ciclo 2»): no es manual.
+      !(orden.origenDetalle?.startsWith(PAUTA_ORIGEN_PREFIX) ?? false);
+    if (!pautaPropia && !servicioLiviano && !manual) return null;
 
     // Mismo criterio que `resolveEquipmentId`: id de Flota o código interno.
     const select = {
       id: true,
+      internalCode: true,
       equipmentClass: true,
       controlUnit: true,
       currentHourmeter: true,
@@ -1420,6 +1609,145 @@ export class OrdenesService {
       }));
     if (!equipo) return null;
 
+    const actual =
+      equipo.controlUnit === 'KM'
+        ? equipo.currentMileage
+        : equipo.currentHourmeter;
+
+    let pauta = pautaPropia;
+    let manualPauta: Extract<CierreLectura, { tipo: 'PAUTA' }>['manual'];
+    let manualLiviano: Extract<CierreLectura, { tipo: 'LIVIANO' }>['manual'];
+    if (manual) {
+      const plan = await db.maintenancePlan.findUnique({
+        where: { equipmentId: equipo.id },
+        include: { items: true },
+      });
+      // Las órdenes del aviso guardan el id de Flota; las del taller, a veces
+      // el código interno: se buscan por los dos.
+      const delEquipo = {
+        id: { not: orden.id },
+        equipoId: { in: [...new Set([equipo.id, equipo.internalCode])] },
+        origen: OrigenOT.PREVENTIVO,
+        estado: { in: ESTADOS_ABIERTOS },
+      };
+      if (plan) {
+        // TODAS las órdenes de la pauta abiertas del equipo (también las de
+        // antes del hito estructurado, que solo lo tienen en «Pauta: …»): la
+        // mantención manual las reemplaza y se cancelan.
+        const abiertas = await db.ordenTrabajo.findMany({
+          where: {
+            ...delEquipo,
+            OR: [
+              { pautaCycle: { not: null }, pautaMilestone: { not: null } },
+              { origenDetalle: { startsWith: PAUTA_ORIGEN_PREFIX } },
+            ],
+          },
+          orderBy: { createdAt: 'desc' },
+          select: {
+            id: true,
+            pautaCycle: true,
+            pautaMilestone: true,
+            origenDetalle: true,
+          },
+        });
+        const reemplazadas = abiertas.map((o) => ({
+          id: o.id,
+          origenDetalle: o.origenDetalle,
+        }));
+        const ancla = (await loadPlanAnchors(db, [equipo.id])).get(equipo.id);
+        // Otra orden cerró la mantención después de crear esta: contarla otra
+        // vez saltaría un hito.
+        if (await this.cerradaDespuesDe(db, ancla?.ordenId, orden)) {
+          this.logger.warn(
+            `Orden ${orden.id}: el último cambio de ${equipo.internalCode} (${ancla?.milestone} · ciclo ${ancla?.cycle}) lo cerró la orden ${ancla?.ordenId} después de crearse la manual — no mueve el ancla`,
+          );
+          return { tipo: 'YA_REGISTRADA' };
+        }
+        // La próxima que muestra la pizarra: misma regla y misma ancla. Sin
+        // ancla sale del contador: el de la mantención (un cierre tardío u
+        // offline no puede caer en el hito de hoy), o el actual.
+        const { next } = computeMaintenanceStatus(
+          {
+            milestones: plan.milestones,
+            initialMilestone: plan.initialMilestone,
+            items: planItemsForStatus(plan),
+          },
+          lectura ?? actual ?? null,
+          ancla ?? null,
+        );
+        const mismo = (
+          a: { cycle: number; milestone: number } | null | undefined,
+          b: { cycle: number | null; milestone: number | null },
+        ) => a != null && a.cycle === b.cycle && a.milestone === b.milestone;
+        // Una orden de la pauta abierta solo presta su hito si es el próximo
+        // o el del último cambio (sus tareas marcadas ya son el ancla): uno
+        // más adelante saltaría hitos.
+        const deLaAbierta = abiertas.find(
+          (o) =>
+            o.pautaCycle != null &&
+            o.pautaMilestone != null &&
+            (mismo(next, {
+              cycle: o.pautaCycle,
+              milestone: o.pautaMilestone,
+            }) ||
+              mismo(ancla, {
+                cycle: o.pautaCycle,
+                milestone: o.pautaMilestone,
+              })),
+        );
+        if (
+          deLaAbierta?.pautaCycle != null &&
+          deLaAbierta.pautaMilestone != null
+        ) {
+          pauta = {
+            cycle: deLaAbierta.pautaCycle,
+            milestone: deLaAbierta.pautaMilestone,
+          };
+        } else if (next) {
+          pauta = { cycle: next.cycle, milestone: next.milestone };
+        } else {
+          return null;
+        }
+        const hito = pauta.milestone;
+        const items = planItemsForStatus(plan)
+          .filter((i) => i.milestones.includes(hito))
+          .map((i) => ({ id: i.id, description: i.description, kind: i.kind }));
+        // Un hito sin operaciones no deja registro que sirva de ancla.
+        if (items.length === 0) {
+          this.logger.warn(
+            `Orden ${orden.id}: el hito ${hito} de la pauta de ${equipo.internalCode} no tiene operaciones — la mantención manual no mueve el ancla`,
+          );
+          return null;
+        }
+        manualPauta = { items, reemplazadas };
+      } else if (
+        equipo.equipmentClass === 'LIGHT' &&
+        equipo.controlUnit === 'KM'
+      ) {
+        const abiertas = await db.ordenTrabajo.findMany({
+          where: {
+            ...delEquipo,
+            tipo: TipoOT.PREVENTIVA,
+            origenDetalle: { startsWith: LIGHT_SERVICE_ORIGEN_PREFIX },
+          },
+          orderBy: { createdAt: 'desc' },
+          select: { id: true, origenDetalle: true },
+        });
+        // Mismo resguardo que en la pauta: otra orden cerró el servicio
+        // después de crear esta.
+        const ancla = (await loadLightAnchors(db, [equipo.id])).get(equipo.id);
+        if (await this.cerradaDespuesDe(db, ancla?.ordenId, orden)) {
+          this.logger.warn(
+            `Orden ${orden.id}: el último servicio de ${equipo.internalCode} lo cerró la orden ${ancla?.ordenId} después de crearse la manual — no mueve el ancla`,
+          );
+          return { tipo: 'YA_REGISTRADA' };
+        }
+        manualLiviano = { reemplazadas: abiertas };
+      } else {
+        return null;
+      }
+    }
+
     // La regla de los 10.000 km es solo de los livianos en km sin pauta: si
     // después recibió pauta, manda la pauta.
     if (servicioLiviano) {
@@ -1432,11 +1760,6 @@ export class OrdenesService {
       });
       if (plan) return null;
     }
-
-    const actual =
-      equipo.controlUnit === 'KM'
-        ? equipo.currentMileage
-        : equipo.currentHourmeter;
 
     if (lectura != null) {
       assertLecturaNoSuperaActual(lectura, actual);
@@ -1451,8 +1774,19 @@ export class OrdenesService {
 
     const usada = lectura ?? actual;
     return pauta
-      ? { tipo: 'PAUTA', equipmentId: equipo.id, ...pauta, lectura: usada }
-      : { tipo: 'LIVIANO', equipmentId: equipo.id, lectura: usada };
+      ? {
+          tipo: 'PAUTA',
+          equipmentId: equipo.id,
+          ...pauta,
+          lectura: usada,
+          ...(manualPauta ? { manual: manualPauta } : {}),
+        }
+      : {
+          tipo: 'LIVIANO',
+          equipmentId: equipo.id,
+          lectura: usada,
+          ...(manualLiviano ? { manual: manualLiviano } : {}),
+        };
   }
 
   /**

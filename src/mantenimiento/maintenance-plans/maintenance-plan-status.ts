@@ -17,6 +17,8 @@
  * cero (con hitos hasta 2.000 h, un equipo con 2.250 h está en las 250 del
  * ciclo y su próxima es la de 500). Ese valor se marca como estimado.
  */
+import type { MaintenancePlanItem } from '@prisma/client';
+
 import { currentCycle } from './maintenance-cycle';
 
 export interface PlanItemForStatus {
@@ -85,6 +87,27 @@ export interface MaintenanceStatus {
    * es el horómetro del cambio menos su hito; sin ella, un múltiplo del ciclo.
    */
   cycleOrigin: number | null;
+}
+
+/**
+ * Las operaciones de una pauta guardada como las lee `computeMaintenanceStatus`:
+ * en el orden de la pauta y con sus hitos ordenados.
+ */
+export function planItemsForStatus(
+  plan: { items: MaintenancePlanItem[] } | null,
+): PlanItemForStatus[] {
+  return [...(plan?.items ?? [])]
+    .sort((a, b) => a.position - b.position)
+    .map((i) => ({
+      id: i.id,
+      kind: i.kind,
+      description: i.description,
+      quantity: i.quantity,
+      unit: i.unit,
+      partNumber: i.partNumber,
+      inventoryItemId: i.inventoryItemId,
+      milestones: [...i.milestones].sort((a, b) => a - b),
+    }));
 }
 
 /** Redondea a una décima, que es lo que marca un horómetro. */

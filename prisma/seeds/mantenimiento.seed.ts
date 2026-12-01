@@ -123,6 +123,7 @@ export async function seedMantenimiento(): Promise<void> {
       equipoId: 'CG-002',
       titulo: 'Cambio de mangueras hidráulicas del tercer tramo',
       estado: 'COMPLETADA',
+      completedAt: new Date(),
       prioridad: 'BAJA',
       tipo: 'CORRECTIVA',
       origen: 'MANUAL',

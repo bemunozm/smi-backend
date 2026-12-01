@@ -87,6 +87,8 @@ describe('OrdenesService', () => {
   const ordenTrabajoCreate = jest.fn();
   const ordenTrabajoUpdate = jest.fn();
   const ordenTrabajoDelete = jest.fn();
+  const ordenTrabajoFindFirst = jest.fn();
+  const ordenTrabajoUpdateMany = jest.fn();
   const intervencionFindMany = jest.fn();
   const intervencionFindUnique = jest.fn();
   const intervencionCreate = jest.fn();
@@ -124,6 +126,11 @@ describe('OrdenesService', () => {
     ordenTrabajoCreate.mockReset();
     ordenTrabajoUpdate.mockReset();
     ordenTrabajoDelete.mockReset();
+    // Sin orden de pauta abierta que la orden manual reemplace.
+    ordenTrabajoFindFirst.mockReset();
+    ordenTrabajoFindFirst.mockResolvedValue(null);
+    ordenTrabajoUpdateMany.mockReset();
+    ordenTrabajoUpdateMany.mockResolvedValue({ count: 1 });
     intervencionFindMany.mockReset();
     intervencionFindMany.mockResolvedValue([]);
     intervencionFindUnique.mockReset();
@@ -196,6 +203,7 @@ describe('OrdenesService', () => {
             ordenTrabajo: {
               findMany: ordenTrabajoFindMany,
               findUnique: ordenTrabajoFindUnique,
+              findFirst: ordenTrabajoFindFirst,
               create: ordenTrabajoCreate,
               update: ordenTrabajoUpdate,
             },
@@ -229,8 +237,11 @@ describe('OrdenesService', () => {
               fn({
                 ordenTrabajo: {
                   findUnique: ordenTrabajoFindUnique,
+                  findMany: ordenTrabajoFindMany,
+                  findFirst: ordenTrabajoFindFirst,
                   create: ordenTrabajoCreate,
                   update: ordenTrabajoUpdate,
+                  updateMany: ordenTrabajoUpdateMany,
                   delete: ordenTrabajoDelete,
                 },
                 hallazgo: {
@@ -370,6 +381,38 @@ describe('OrdenesService', () => {
       expect(tareaOTUpdate).not.toHaveBeenCalled();
     });
 
+    it('en una orden CANCELADA rechaza la marca con 409 y no escribe nada (sync offline tardío)', async () => {
+      // La orden del aviso que canceló una preventiva hecha a mano: una
+      // marca encolada en un teléfono no puede revivirla ni mover el ancla.
+      tareaOTFindUnique.mockResolvedValue({
+        id: 'tarea_b',
+        ordenId: 'orden_prev',
+        planItemId: 'item_b',
+        texto: 'Cambio de filtro',
+      });
+      ordenTrabajoFindUnique.mockResolvedValue({
+        ...MOCK_PREVENTIVA,
+        estado: 'CANCELADA',
+      });
+
+      await expect(
+        service.updateTarea(
+          'orden_prev',
+          'tarea_b',
+          { hecha: true, fotoKey: 'tmp/user_mantenedor/foto.jpg' },
+          EDITOR,
+        ),
+      ).rejects.toThrow(
+        new ConflictException(
+          'La operación está cancelada: ya no se pueden marcar sus tareas.',
+        ),
+      );
+      expect(claimTmp).not.toHaveBeenCalled();
+      expect(tareaOTUpdate).not.toHaveBeenCalled();
+      expect(recordUpsert).not.toHaveBeenCalled();
+      expect(ordenTrabajoUpdate).not.toHaveBeenCalled();
+    });
+
     it('en una orden corriente actualiza la tarea sin tocar estado ni registro del ciclo', async () => {
       tareaOTFindUnique.mockResolvedValue({
         id: 'tarea_1',
@@ -484,8 +527,20 @@ describe('OrdenesService', () => {
       );
 
       expect(ordenTrabajoUpdate).toHaveBeenCalledWith(
-        expect.objectContaining({ data: { estado: 'COMPLETADA' } }),
+        expect.objectContaining({
+          data: {
+            estado: 'COMPLETADA',
+            completedAt: expect.any(Date) as unknown,
+          },
+        }),
       );
+      // La fecha de cierre se escribe una sola vez, en el cruce.
+      const conCierre = (
+        ordenTrabajoUpdate.mock.calls as unknown as Array<
+          [{ data: Record<string, unknown> }]
+        >
+      ).filter(([args]) => 'completedAt' in args.data);
+      expect(conCierre).toHaveLength(1);
       expect(emit).toHaveBeenCalledWith(
         DOMAIN_EVENTS.ORDEN_COMPLETED,
         expect.objectContaining({ ordenId: 'orden_prev' }),
@@ -1035,6 +1090,12 @@ describe('OrdenesService', () => {
         tipo: 'PREVENTIVA',
         origen: 'MANUAL',
       });
+      // Nace completada: su cierre es cuando se registra, no la fecha
+      // declarada de la mantención.
+      expect(data.completedAt).toBeInstanceOf(Date);
+      expect((data.completedAt as Date).getTime()).toBeGreaterThan(
+        Date.now() - 60_000,
+      );
       // Mediodía UTC, no medianoche: en hora de Chile una medianoche UTC se
       // mostraría como el día anterior.
       expect(data.tareas).toEqual({
@@ -1784,7 +1845,12 @@ describe('OrdenesService', () => {
       expect(data.counterAt).toBe(240);
       expect(data.doneAt).toBeInstanceOf(Date);
       expect(ordenTrabajoUpdate).toHaveBeenCalledWith(
-        expect.objectContaining({ data: { estado: 'COMPLETADA' } }),
+        expect.objectContaining({
+          data: {
+            estado: 'COMPLETADA',
+            completedAt: expect.any(Date) as unknown,
+          },
+        }),
       );
     });
 
@@ -2051,6 +2117,1038 @@ describe('OrdenesService', () => {
 
       expect(recordCreate).not.toHaveBeenCalled();
       expect(recordUpdateMany).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('completedAt (fecha de cierre de la orden)', () => {
+    beforeEach(() => {
+      userFindMany.mockResolvedValue([MOCK_MANTENEDOR]);
+    });
+
+    const datosDelUpdate = () =>
+      (
+        ordenTrabajoUpdate.mock.calls as unknown as Array<
+          [{ data: Record<string, unknown> }]
+        >
+      ).map(([args]) => args.data);
+
+    it('PATCH al completar la escribe una sola vez', async () => {
+      ordenTrabajoFindUnique.mockResolvedValue({
+        ...MOCK_ORDEN,
+        estado: 'EN_PROCESO',
+      });
+      ordenTrabajoUpdate.mockResolvedValue({
+        ...MOCK_ORDEN,
+        estado: 'COMPLETADA',
+      });
+
+      await service.update(
+        'orden_1',
+        { estado: 'COMPLETADA' },
+        MOCK_MANTENEDOR,
+      );
+
+      const datos = datosDelUpdate();
+      expect(datos).toHaveLength(1);
+      expect(datos[0].completedAt).toBeInstanceOf(Date);
+    });
+
+    it('PATCH sin cruce (reintento de un cierre, o editar el título de una completada) no la toca', async () => {
+      const completadaYa = { ...MOCK_ORDEN, estado: 'COMPLETADA' };
+      ordenTrabajoFindUnique.mockResolvedValue(completadaYa);
+      ordenTrabajoUpdate.mockResolvedValue(completadaYa);
+
+      await service.update(
+        'orden_1',
+        { estado: 'COMPLETADA' },
+        MOCK_MANTENEDOR,
+      );
+      await service.update(
+        'orden_1',
+        { titulo: 'Frenos (corregido)', prioridad: 'ALTA' },
+        MOCK_MANTENEDOR,
+      );
+
+      for (const data of datosDelUpdate()) {
+        expect(data).not.toHaveProperty('completedAt');
+      }
+    });
+
+    it('si la orden sale de COMPLETADA vuelve a nulo', async () => {
+      ordenTrabajoFindUnique.mockResolvedValue({
+        ...MOCK_ORDEN,
+        estado: 'COMPLETADA',
+      });
+      ordenTrabajoUpdate.mockResolvedValue({
+        ...MOCK_ORDEN,
+        estado: 'EN_PROCESO',
+      });
+
+      await service.update(
+        'orden_1',
+        { estado: 'EN_PROCESO' },
+        MOCK_MANTENEDOR,
+      );
+
+      expect(datosDelUpdate()[0].completedAt).toBeNull();
+    });
+
+    it('«Finalizar tarea» la escribe una sola vez', async () => {
+      const intervencionId = '7f1c2a3b-4d5e-4f60-8a71-9b8c7d6e5f42';
+      const abierta = { ...MOCK_ORDEN, estado: 'EN_PROCESO' };
+      ordenTrabajoFindUnique.mockResolvedValue(abierta);
+      ordenTrabajoUpdate.mockResolvedValue({
+        ...abierta,
+        estado: 'COMPLETADA',
+      });
+      intervencionCreate.mockResolvedValue({
+        id: intervencionId,
+        ordenId: 'orden_1',
+        tipo: 'CORRECTIVA',
+        detalle: 'Cambio de balatas',
+        horasHombre: null,
+        horometro: null,
+        fotoKey: null,
+        fotos: [],
+        soloLectura: false,
+        fecha: new Date('2026-11-30T12:00:00.000Z'),
+        realizadaPorId: MOCK_MANTENEDOR.id,
+        insumos: [],
+      });
+      userFindMany.mockResolvedValue([MOCK_MANTENEDOR]);
+
+      await service.finalizar(
+        'orden_1',
+        {
+          id: intervencionId,
+          tipo: 'CORRECTIVA',
+          detalle: 'Cambio de balatas',
+        },
+        MOCK_MANTENEDOR,
+      );
+
+      const conCierre = datosDelUpdate().filter((d) => 'completedAt' in d);
+      expect(conCierre).toHaveLength(1);
+      expect(conCierre[0].completedAt).toBeInstanceOf(Date);
+    });
+  });
+
+  describe('orden PREVENTIVA hecha a mano (sin hito de la pauta)', () => {
+    /** Lo que crea la bitácora del taller: PREVENTIVA, sin hito ni tareas. */
+    const MANUAL = {
+      ...MOCK_ORDEN,
+      id: 'orden_man',
+      equipoId: 'SEM 01',
+      asignadoAId: null,
+      titulo: 'MANTENCION PREVENTIVA',
+      estado: 'EN_PROCESO',
+      tipo: 'PREVENTIVA',
+      origen: 'PREVENTIVO',
+      origenDetalle: null,
+      tareas: [],
+      // Creada después del último cambio (ver `ANCLA_250`).
+      createdAt: new Date('2026-11-20T12:00:00.000Z'),
+    };
+    const SEM01 = {
+      id: 'eq_sem01',
+      internalCode: 'SEM 01',
+      equipmentClass: 'HEAVY',
+      controlUnit: 'HOURS',
+      currentHourmeter: 2_600,
+      currentMileage: null,
+    };
+    const CAMIONETA = {
+      id: 'eq_liv',
+      internalCode: 'CM-010',
+      equipmentClass: 'LIGHT',
+      controlUnit: 'KM',
+      currentHourmeter: null,
+      currentMileage: 31_500,
+    };
+    const item = (
+      id: string,
+      position: number,
+      description: string,
+      milestones: number[],
+    ) => ({
+      id,
+      planId: 'plan_sem01',
+      position,
+      kind: 'LUBRICANTE',
+      description,
+      quantity: null,
+      unit: null,
+      partNumber: null,
+      inventoryItemId: null,
+      milestones,
+    });
+    /** Pauta de 250/500/750/1.000 h: el aceite en todos, el filtro en 500 y 1.000. */
+    const PAUTA_SEM01 = {
+      id: 'plan_sem01',
+      equipmentId: 'eq_sem01',
+      milestones: [250, 500, 750, 1000],
+      initialMilestone: null,
+      alertBefore: 50,
+      items: [
+        item('item_1', 0, 'Cambio de aceite', [250, 500, 750, 1000]),
+        item('item_2', 1, 'Cambio de filtro', [500, 1000]),
+      ],
+    };
+    type Registro = {
+      equipmentId: string;
+      milestone: number;
+      cycle: number;
+      counterAt: number;
+      doneAt: Date;
+      ordenId: string | null;
+    };
+    /** El último cambio real: la de 250 h de la vuelta 3, a las 2.480 h. */
+    const ANCLA_250: Registro = {
+      equipmentId: 'eq_sem01',
+      milestone: 250,
+      cycle: 3,
+      counterAt: 2_480,
+      doneAt: new Date('2026-11-01T12:00:00.000Z'),
+      ordenId: null,
+    };
+    const ABIERTAS = { in: ['PENDIENTE', 'ASIGNADA', 'EN_PROCESO'] };
+
+    /**
+     * Los registros con contador del equipo; el mock respeta el `NOT` con que
+     * se excluye un hito y vuelta (la «mantención anterior» de la validación).
+     */
+    const conRegistros = (registros: Registro[]) =>
+      recordFindMany.mockImplementation(
+        (args: { where: { NOT?: { cycle: number; milestone?: number } } }) => {
+          const excluir = args.where.NOT;
+          return Promise.resolve(
+            registros.filter(
+              (r) =>
+                !excluir ||
+                !(
+                  r.cycle === excluir.cycle &&
+                  (excluir.milestone === undefined ||
+                    r.milestone === excluir.milestone)
+                ),
+            ),
+          );
+        },
+      );
+
+    /** `equipoId` es el código interno: la búsqueda por id no encuentra nada. */
+    const conEquipo = (equipo: {
+      id: string;
+      internalCode: string;
+      currentHourmeter: number | null;
+    }) =>
+      equipmentFindUnique.mockImplementation(
+        (args: { where: { id?: string; internalCode?: string } }) =>
+          Promise.resolve(
+            args.where.id === equipo.id ||
+              args.where.internalCode === equipo.internalCode
+              ? equipo
+              : null,
+          ),
+      );
+
+    /** Una orden de la pauta abierta del equipo (la tarjeta del aviso). */
+    const delAviso = (id: string, cycle: number, milestone: number) => ({
+      id,
+      pautaCycle: cycle,
+      pautaMilestone: milestone,
+      origenDetalle: `Pauta: ${milestone.toLocaleString('es-CL')} h · ciclo ${cycle}`,
+    });
+
+    /** Las otras órdenes que el cierre puede leer (la que escribió el ancla). */
+    let otras: Record<string, Record<string, unknown>> = {};
+    const porId = (o: Record<string, unknown>) =>
+      ordenTrabajoFindUnique.mockImplementation(
+        (args: { where: { id: string } }) =>
+          Promise.resolve(
+            args.where.id === o.id ? o : (otras[args.where.id] ?? null),
+          ),
+      );
+    /** Una orden que ya se completó, con su fecha de cierre (`updatedAt`). */
+    const completada = (
+      cerradaEl: string,
+      extra: Record<string, unknown> = {},
+    ) => ({
+      estado: 'COMPLETADA',
+      origen: 'PREVENTIVO',
+      origenDetalle: 'Pauta: 500 h · ciclo 3',
+      createdAt: new Date('2026-11-01T12:00:00.000Z'),
+      updatedAt: new Date(cerradaEl),
+      completedAt: new Date(cerradaEl),
+      ...extra,
+    });
+
+    const cerrar = (o: Record<string, unknown>, lecturaMantencion?: number) => {
+      porId(o);
+      ordenTrabajoUpdate.mockImplementation(
+        (args: { data: Record<string, unknown> }) =>
+          Promise.resolve({ ...o, ...args.data }),
+      );
+      return service.update(
+        o.id as string,
+        {
+          estado: 'COMPLETADA',
+          ...(lecturaMantencion != null ? { lecturaMantencion } : {}),
+        },
+        MOCK_MANTENEDOR,
+      );
+    };
+
+    const registro = (
+      planItemId: string,
+      description: string,
+      cycle: number,
+      milestone: number,
+      counterAt: number,
+    ) => ({
+      equipmentId: 'eq_sem01',
+      planItemId,
+      cycle,
+      milestone,
+      description,
+      kind: 'LUBRICANTE',
+      counterAt,
+      doneById: MOCK_MANTENEDOR.id,
+      doneByName: MOCK_MANTENEDOR.name,
+      ordenId: 'orden_man',
+    });
+
+    /** La cancelación de una orden del aviso reemplazada por la manual. */
+    const cancelacion = (
+      id: string,
+      origenDetalle: string,
+      titulo = 'MANTENCION PREVENTIVA',
+    ) => ({
+      where: { id, estado: ABIERTAS },
+      data: {
+        estado: 'CANCELADA',
+        origenDetalle: `${origenDetalle} — Cancelada: la mantención se registró con la orden «${titulo}»`,
+      },
+    });
+
+    beforeEach(() => {
+      userFindMany.mockResolvedValue([MOCK_MANTENEDOR]);
+      conEquipo(SEM01);
+      planFindUnique.mockResolvedValue(PAUTA_SEM01);
+      conRegistros([ANCLA_250]);
+      // Sin órdenes del aviso abiertas.
+      ordenTrabajoFindMany.mockResolvedValue([]);
+      otras = {};
+    });
+
+    it('sin orden de pauta abierta cuenta como el próximo hito de la pizarra y le deja el hito a la orden', async () => {
+      await cerrar(MANUAL, 2_590);
+
+      // Desde la de 250 h de la vuelta 3, la próxima es la de 500 h: sus dos
+      // operaciones quedan hechas con la lectura del cierre.
+      expect(recordCreateMany).toHaveBeenCalledWith({
+        data: [
+          registro('item_1', 'Cambio de aceite', 3, 500, 2_590),
+          registro('item_2', 'Cambio de filtro', 3, 500, 2_590),
+        ],
+        skipDuplicates: true,
+      });
+      expect(recordUpdateMany).toHaveBeenCalledWith({
+        where: {
+          equipmentId: { in: ['eq_sem01', 'SEM 01'] },
+          planItemId: { not: null },
+          cycle: 3,
+          milestone: 500,
+        },
+        data: expect.objectContaining({
+          counterAt: 2_590,
+          ordenId: 'orden_man',
+        }) as unknown,
+      });
+      // La orden queda como una de la pauta («Editar último cambio», ancla).
+      expect(ordenTrabajoUpdate).toHaveBeenCalledWith({
+        where: { id: 'orden_man' },
+        data: { pautaCycle: 3, pautaMilestone: 500 },
+      });
+      // Busca TODAS las órdenes de la pauta abiertas, por id y por código,
+      // también las anteriores al hito estructurado.
+      expect(ordenTrabajoFindMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            id: { not: 'orden_man' },
+            equipoId: { in: ['eq_sem01', 'SEM 01'] },
+            origen: 'PREVENTIVO',
+            estado: ABIERTAS,
+            OR: [
+              { pautaCycle: { not: null }, pautaMilestone: { not: null } },
+              { origenDetalle: { startsWith: 'Pauta: ' } },
+            ],
+          },
+        }),
+      );
+      expect(ordenTrabajoUpdateMany).not.toHaveBeenCalled();
+      expect(emit).toHaveBeenCalledWith(
+        DOMAIN_EVENTS.ORDEN_COMPLETED,
+        expect.objectContaining({ ordenId: 'orden_man' }),
+      );
+    });
+
+    it('sin lectura usa la actual del equipo, igual que una orden de pauta', async () => {
+      await cerrar(MANUAL);
+
+      expect(recordCreateMany).toHaveBeenCalledWith({
+        data: [
+          registro('item_1', 'Cambio de aceite', 3, 500, 2_600),
+          registro('item_2', 'Cambio de filtro', 3, 500, 2_600),
+        ],
+        skipDuplicates: true,
+      });
+    });
+
+    it('sin último cambio (estimado) el hito sale de la lectura de la mantención, no del horómetro de hoy', async () => {
+      conRegistros([]);
+
+      // 2.480 h → la de 500 h de la vuelta 3; con el horómetro de hoy
+      // (2.600 h) habría sido la de 750 h.
+      await cerrar(MANUAL, 2_480);
+
+      expect(recordCreateMany).toHaveBeenCalledWith({
+        data: [
+          registro('item_1', 'Cambio de aceite', 3, 500, 2_480),
+          registro('item_2', 'Cambio de filtro', 3, 500, 2_480),
+        ],
+        skipDuplicates: true,
+      });
+      expect(ordenTrabajoUpdate).toHaveBeenCalledWith({
+        where: { id: 'orden_man' },
+        data: { pautaCycle: 3, pautaMilestone: 500 },
+      });
+    });
+
+    it('tras el último hito del ciclo cuenta la primera de la vuelta siguiente', async () => {
+      conEquipo({ ...SEM01, currentHourmeter: 3_800 });
+      conRegistros([
+        { ...ANCLA_250, milestone: 1000, cycle: 3, counterAt: 3_480 },
+      ]);
+
+      await cerrar(MANUAL, 3_720);
+
+      expect(recordCreateMany).toHaveBeenCalledWith({
+        data: [registro('item_1', 'Cambio de aceite', 4, 250, 3_720)],
+        skipDuplicates: true,
+      });
+      expect(ordenTrabajoUpdate).toHaveBeenCalledWith({
+        where: { id: 'orden_man' },
+        data: { pautaCycle: 4, pautaMilestone: 250 },
+      });
+    });
+
+    it('con la orden de pauta abierta del próximo hito usa ese hito y la cancela apuntando a la manual', async () => {
+      ordenTrabajoFindMany.mockResolvedValue([delAviso('orden_aviso', 3, 500)]);
+
+      await cerrar(MANUAL, 2_590);
+
+      expect(recordCreateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: [
+            registro('item_1', 'Cambio de aceite', 3, 500, 2_590),
+            registro('item_2', 'Cambio de filtro', 3, 500, 2_590),
+          ],
+        }),
+      );
+      // Condicionada a seguir abierta: un reintento no la vuelve a tocar.
+      expect(ordenTrabajoUpdateMany).toHaveBeenCalledWith(
+        cancelacion('orden_aviso', 'Pauta: 500 h · ciclo 3'),
+      );
+    });
+
+    it('una orden de pauta abierta MÁS ADELANTE que el próximo hito no hace saltar hitos (se cancela igual)', async () => {
+      ordenTrabajoFindMany.mockResolvedValue([delAviso('orden_aviso', 3, 750)]);
+
+      await cerrar(MANUAL, 2_590);
+
+      // Desde la de 250 h toca la de 500 h, no la de 750 h de la orden.
+      expect(ordenTrabajoUpdate).toHaveBeenCalledWith({
+        where: { id: 'orden_man' },
+        data: { pautaCycle: 3, pautaMilestone: 500 },
+      });
+      expect(ordenTrabajoUpdateMany).toHaveBeenCalledWith(
+        cancelacion('orden_aviso', 'Pauta: 750 h · ciclo 3'),
+      );
+    });
+
+    it('una orden de pauta abierta que quedó atrás del último cambio se cancela, pero cuenta el próximo hito', async () => {
+      ordenTrabajoFindMany.mockResolvedValue([
+        delAviso('orden_vieja', 2, 1000),
+      ]);
+
+      await cerrar(MANUAL, 2_590);
+
+      expect(ordenTrabajoUpdate).toHaveBeenCalledWith({
+        where: { id: 'orden_man' },
+        data: { pautaCycle: 3, pautaMilestone: 500 },
+      });
+      expect(ordenTrabajoUpdateMany).toHaveBeenCalledWith(
+        cancelacion('orden_vieja', 'Pauta: 1.000 h · ciclo 2'),
+      );
+    });
+
+    it('B: con la orden de pauta a medio marcar DESPUÉS de crear la manual completa ese hito y la cancela', async () => {
+      // La de 500 h del aviso tiene su aceite marcado después de crear la
+      // manual: ese registro es hoy el último cambio, pero su orden sigue
+      // abierta (no cerró la mantención) — no frena a la manual.
+      conRegistros([
+        {
+          ...ANCLA_250,
+          milestone: 500,
+          counterAt: 2_550,
+          doneAt: new Date('2026-11-25T12:00:00.000Z'),
+          ordenId: 'orden_aviso',
+        },
+        ANCLA_250,
+      ]);
+      otras = {
+        orden_aviso: {
+          ...completada('2026-11-25T12:00:00.000Z'),
+          estado: 'EN_PROCESO',
+        },
+      };
+      ordenTrabajoFindMany.mockResolvedValue([delAviso('orden_aviso', 3, 500)]);
+
+      await cerrar(MANUAL, 2_590);
+
+      // Contada desde ese último cambio la próxima sería la de 750 h: la
+      // orden completa el hito que ya estaba empezado.
+      expect(recordCreateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: [
+            registro('item_1', 'Cambio de aceite', 3, 500, 2_590),
+            registro('item_2', 'Cambio de filtro', 3, 500, 2_590),
+          ],
+        }),
+      );
+      expect(ordenTrabajoUpdate).toHaveBeenCalledWith({
+        where: { id: 'orden_man' },
+        data: { pautaCycle: 3, pautaMilestone: 500 },
+      });
+      expect(ordenTrabajoUpdateMany).toHaveBeenCalledWith(
+        cancelacion('orden_aviso', 'Pauta: 500 h · ciclo 3'),
+      );
+    });
+
+    it('cancela TODAS las órdenes de la pauta abiertas, también las anteriores al hito estructurado', async () => {
+      ordenTrabajoFindMany.mockResolvedValue([
+        delAviso('orden_aviso', 3, 500),
+        {
+          id: 'orden_antigua',
+          pautaCycle: null,
+          pautaMilestone: null,
+          origenDetalle: 'Pauta: 250 h · ciclo 3',
+        },
+      ]);
+
+      await cerrar(MANUAL, 2_590);
+
+      expect(ordenTrabajoUpdateMany).toHaveBeenCalledTimes(2);
+      expect(ordenTrabajoUpdateMany).toHaveBeenCalledWith(
+        cancelacion('orden_aviso', 'Pauta: 500 h · ciclo 3'),
+      );
+      expect(ordenTrabajoUpdateMany).toHaveBeenCalledWith(
+        cancelacion('orden_antigua', 'Pauta: 250 h · ciclo 3'),
+      );
+    });
+
+    it('si OTRA orden cerró el último cambio después de crear la manual no la cuenta otra vez ni cancela nada', async () => {
+      // El admin finalizó la de 500 h del aviso cuando la manual ya existía:
+      // contar la manual como la de 750 h haría saltar la pizarra a 1.000 h.
+      conRegistros([
+        {
+          ...ANCLA_250,
+          milestone: 500,
+          counterAt: 2_550,
+          doneAt: new Date('2026-11-25T12:00:00.000Z'),
+          ordenId: 'orden_aviso',
+        },
+      ]);
+      otras = { orden_aviso: completada('2026-11-25T12:00:00.000Z') };
+      ordenTrabajoFindMany.mockResolvedValue([delAviso('orden_otra', 3, 750)]);
+
+      await cerrar(MANUAL, 2_590);
+
+      expect(recordCreateMany).not.toHaveBeenCalled();
+      expect(recordUpdateMany).not.toHaveBeenCalled();
+      expect(ordenTrabajoUpdateMany).not.toHaveBeenCalled();
+      // Solo la escritura del cierre: sin hito para la manual.
+      expect(ordenTrabajoUpdate).toHaveBeenCalledTimes(1);
+      expect(ordenTrabajoUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ estado: 'COMPLETADA' }) as unknown,
+        }),
+      );
+    });
+
+    it('dos manuales del mismo trabajo: la segunda no vuelve a contar lo que cerró la primera', async () => {
+      conRegistros([
+        {
+          ...ANCLA_250,
+          milestone: 500,
+          counterAt: 2_550,
+          doneAt: new Date('2026-11-25T12:00:00.000Z'),
+          ordenId: 'orden_man_1',
+        },
+      ]);
+      otras = {
+        orden_man_1: completada('2026-11-25T12:00:00.000Z', {
+          origenDetalle: null,
+        }),
+      };
+
+      await cerrar(MANUAL, 2_590);
+
+      expect(recordCreateMany).not.toHaveBeenCalled();
+      expect(ordenTrabajoUpdate).toHaveBeenCalledTimes(1);
+    });
+
+    it('A: una marca de la grilla en el hito del último cambio después de crear la manual no la frena', async () => {
+      // Alguien completó en la grilla una operación olvidada de la de 250 h:
+      // su `doneAt` es posterior a la manual, pero no la cerró una orden.
+      conRegistros([
+        { ...ANCLA_250, doneAt: new Date('2026-11-25T12:00:00.000Z') },
+      ]);
+
+      await cerrar(MANUAL, 2_590);
+
+      expect(recordCreateMany).toHaveBeenCalledWith({
+        data: [
+          registro('item_1', 'Cambio de aceite', 3, 500, 2_590),
+          registro('item_2', 'Cambio de filtro', 3, 500, 2_590),
+        ],
+        skipDuplicates: true,
+      });
+    });
+
+    it('A: «Editar último cambio» después de crear la manual no la frena si su orden cerró antes', async () => {
+      // La corrección renueva el `doneAt` de los registros; la orden de esa
+      // mantención se cerró antes de crear la manual.
+      conRegistros([
+        {
+          ...ANCLA_250,
+          doneAt: new Date('2026-11-25T12:00:00.000Z'),
+          ordenId: 'orden_250',
+        },
+      ]);
+      otras = { orden_250: completada('2026-11-10T15:00:00.000Z') };
+
+      await cerrar(MANUAL, 2_590);
+
+      expect(ordenTrabajoUpdate).toHaveBeenCalledWith({
+        where: { id: 'orden_man' },
+        data: { pautaCycle: 3, pautaMilestone: 500 },
+      });
+    });
+
+    it('C: una mantención anterior cuenta por su creación, no por el mediodía UTC de su fecha', async () => {
+      // Registrada el 19-11 con fecha del 20-11 (doneAt a las 12:00Z, después
+      // de crear la manual) y editada el 26-11: se creó antes que la manual.
+      const historica = {
+        estado: 'COMPLETADA',
+        origen: 'MANUAL',
+        origenDetalle: 'Mantención anterior (registro histórico)',
+        createdAt: new Date('2026-11-19T20:00:00.000Z'),
+        updatedAt: new Date('2026-11-26T10:00:00.000Z'),
+        completedAt: new Date('2026-11-19T20:00:00.000Z'),
+      };
+      conRegistros([
+        {
+          ...ANCLA_250,
+          doneAt: new Date('2026-11-20T12:00:00.000Z'),
+          ordenId: 'ot_hist',
+        },
+      ]);
+      otras = { ot_hist: historica };
+
+      await cerrar(MANUAL, 2_590);
+
+      expect(recordCreateMany).toHaveBeenCalled();
+    });
+
+    it('C: una mantención anterior registrada DESPUÉS de crear la manual ya cuenta esa mantención', async () => {
+      conRegistros([
+        {
+          ...ANCLA_250,
+          milestone: 500,
+          counterAt: 2_550,
+          // Fecha declarada anterior a la manual: lo que manda es su creación.
+          doneAt: new Date('2026-11-18T12:00:00.000Z'),
+          ordenId: 'ot_hist',
+        },
+      ]);
+      otras = {
+        ot_hist: {
+          estado: 'COMPLETADA',
+          origen: 'MANUAL',
+          origenDetalle: 'Mantención anterior (registro histórico)',
+          createdAt: new Date('2026-11-21T09:00:00.000Z'),
+          updatedAt: new Date('2026-11-21T09:00:00.000Z'),
+          completedAt: new Date('2026-11-21T09:00:00.000Z'),
+        },
+      };
+
+      await cerrar(MANUAL, 2_590);
+
+      expect(recordCreateMany).not.toHaveBeenCalled();
+    });
+
+    it('no se puede completar por PATCH una orden CANCELADA (la del aviso que reemplazó una manual)', async () => {
+      ordenTrabajoFindUnique.mockResolvedValue({
+        ...MOCK_PREVENTIVA,
+        estado: 'CANCELADA',
+        origenDetalle:
+          'Pauta: 250 h · ciclo 1 — Cancelada: la mantención se registró con la orden «MANTENCION PREVENTIVA»',
+      });
+
+      await expect(
+        service.update(
+          'orden_prev',
+          { estado: 'COMPLETADA', lecturaMantencion: 240 },
+          MOCK_MANTENEDOR,
+        ),
+      ).rejects.toThrow(
+        new ConflictException(
+          'La operación está cancelada: no se puede finalizar.',
+        ),
+      );
+      expect(recordCreateMany).not.toHaveBeenCalled();
+      expect(recordUpdateMany).not.toHaveBeenCalled();
+      expect(ordenTrabajoUpdate).not.toHaveBeenCalled();
+      expect(emit).not.toHaveBeenCalled();
+    });
+
+    it('escrituras posteriores al cierre de la orden del ancla (renombre del equipo, título, reintento) no frenan', async () => {
+      // Su `updatedAt` es posterior a la manual (el renombre del código del
+      // equipo o un título lo renuevan), pero se completó antes.
+      conRegistros([{ ...ANCLA_250, ordenId: 'orden_250' }]);
+      otras = {
+        orden_250: completada('2026-11-10T15:00:00.000Z', {
+          updatedAt: new Date('2026-11-28T09:00:00.000Z'),
+        }),
+      };
+
+      await cerrar(MANUAL, 2_590);
+
+      expect(ordenTrabajoUpdate).toHaveBeenCalledWith({
+        where: { id: 'orden_man' },
+        data: { pautaCycle: 3, pautaMilestone: 500 },
+      });
+    });
+
+    it('una COMPLETADA sin fecha de cierre no frena', async () => {
+      conRegistros([{ ...ANCLA_250, ordenId: 'orden_250' }]);
+      otras = {
+        orden_250: completada('2026-11-28T09:00:00.000Z', {
+          completedAt: null,
+        }),
+      };
+
+      await cerrar(MANUAL, 2_590);
+
+      expect(recordCreateMany).toHaveBeenCalled();
+    });
+
+    it('la lectura no puede pasar la actual del equipo → 400 sin escribir nada', async () => {
+      await expect(cerrar(MANUAL, 2_700)).rejects.toThrow(
+        new BadRequestException(
+          'La lectura de la mantención (2.700) no puede ser mayor que la lectura actual del equipo (2.600).',
+        ),
+      );
+      expect(recordCreateMany).not.toHaveBeenCalled();
+      expect(ordenTrabajoUpdate).not.toHaveBeenCalled();
+      expect(ordenTrabajoUpdateMany).not.toHaveBeenCalled();
+    });
+
+    it('la lectura no puede quedar antes que el último cambio → 400', async () => {
+      await expect(cerrar(MANUAL, 2_400)).rejects.toThrow(
+        new BadRequestException(
+          'La lectura de la mantención (2.400) no puede ser menor que la de la mantención anterior (2.480).',
+        ),
+      );
+      expect(recordCreateMany).not.toHaveBeenCalled();
+      expect(ordenTrabajoUpdateMany).not.toHaveBeenCalled();
+    });
+
+    it('la mantención anterior no cuenta los registros del propio hito (marcas de la orden de pauta)', async () => {
+      // El último cambio es la de 500 h (marcada en la orden del aviso, antes
+      // de crear la manual) a 2.550 h; la anterior, la de 250 h a 2.480 h.
+      conRegistros([
+        {
+          ...ANCLA_250,
+          milestone: 500,
+          counterAt: 2_550,
+          doneAt: new Date('2026-11-15T12:00:00.000Z'),
+          ordenId: 'orden_aviso',
+        },
+        ANCLA_250,
+      ]);
+      ordenTrabajoFindMany.mockResolvedValue([delAviso('orden_aviso', 3, 500)]);
+
+      // 2.500 < 2.550 de su propia marca, pero ≥ 2.480 de la anterior: vale.
+      await cerrar(MANUAL, 2_500);
+
+      expect(recordCreateMany).toHaveBeenCalled();
+      const calls = recordFindMany.mock.calls as unknown as Array<
+        [{ where: Record<string, unknown> }]
+      >;
+      expect(calls[calls.length - 1][0].where.NOT).toEqual({
+        cycle: 3,
+        milestone: 500,
+      });
+    });
+
+    it('el reintento de un cierre ya aplicado no vuelve a escribir nada', async () => {
+      const yaCerrada = {
+        ...MANUAL,
+        estado: 'COMPLETADA',
+        pautaCycle: 3,
+        pautaMilestone: 500,
+      };
+      ordenTrabajoFindUnique.mockResolvedValue(yaCerrada);
+      ordenTrabajoUpdate.mockResolvedValue(yaCerrada);
+
+      await service.update(
+        'orden_man',
+        { estado: 'COMPLETADA', lecturaMantencion: 2_590 },
+        MOCK_MANTENEDOR,
+      );
+
+      expect(recordCreateMany).not.toHaveBeenCalled();
+      expect(recordUpdateMany).not.toHaveBeenCalled();
+      expect(ordenTrabajoUpdateMany).not.toHaveBeenCalled();
+    });
+
+    it('«Finalizar tarea» (cierre atómico) también la cuenta como el próximo hito', async () => {
+      const intervencionId = '7f1c2a3b-4d5e-4f60-8a71-9b8c7d6e5f41';
+      ordenTrabajoFindUnique.mockResolvedValue(MANUAL);
+      ordenTrabajoUpdate.mockImplementation(
+        (args: { data: Record<string, unknown> }) =>
+          Promise.resolve({ ...MANUAL, ...args.data }),
+      );
+      intervencionCreate.mockResolvedValue({
+        id: intervencionId,
+        ordenId: 'orden_man',
+        tipo: 'PREVENTIVA',
+        detalle: 'Mantención de 500 h',
+        horasHombre: null,
+        horometro: null,
+        fotoKey: null,
+        fotos: [],
+        soloLectura: false,
+        fecha: new Date('2026-11-30T12:00:00.000Z'),
+        realizadaPorId: MOCK_MANTENEDOR.id,
+        insumos: [],
+      });
+
+      await service.finalizar(
+        'orden_man',
+        {
+          id: intervencionId,
+          tipo: 'PREVENTIVA',
+          detalle: 'Mantención de 500 h',
+          lecturaMantencion: 2_590,
+          equipmentStatus: 'OPERATIONAL',
+        },
+        MOCK_MANTENEDOR,
+      );
+
+      expect(recordCreateMany).toHaveBeenCalledWith({
+        data: [
+          registro('item_1', 'Cambio de aceite', 3, 500, 2_590),
+          registro('item_2', 'Cambio de filtro', 3, 500, 2_590),
+        ],
+        skipDuplicates: true,
+      });
+      expect(ordenTrabajoUpdate).toHaveBeenCalledWith({
+        where: { id: 'orden_man' },
+        data: { pautaCycle: 3, pautaMilestone: 500 },
+      });
+    });
+
+    it('una CORRECTIVA hecha a mano en un equipo con pauta no mueve el ancla', async () => {
+      await cerrar({ ...MANUAL, tipo: 'CORRECTIVA', origen: 'MANUAL' }, 2_590);
+
+      expect(recordCreateMany).not.toHaveBeenCalled();
+      expect(recordUpdateMany).not.toHaveBeenCalled();
+      expect(planFindUnique).not.toHaveBeenCalled();
+    });
+
+    it('un equipo sin pauta que no es un liviano en km queda como antes', async () => {
+      planFindUnique.mockResolvedValue(null);
+
+      await cerrar(MANUAL, 2_590);
+
+      expect(recordCreateMany).not.toHaveBeenCalled();
+      expect(recordCreate).not.toHaveBeenCalled();
+      expect(ordenTrabajoUpdateMany).not.toHaveBeenCalled();
+      expect(ordenTrabajoUpdate).toHaveBeenCalledTimes(1);
+    });
+
+    it('una orden de pauta anterior al hito estructurado («Pauta: …») no se toma por manual', async () => {
+      await cerrar(
+        { ...MANUAL, origenDetalle: 'Pauta: 500 h · ciclo 3' },
+        2_590,
+      );
+
+      expect(recordCreateMany).not.toHaveBeenCalled();
+      expect(ordenTrabajoUpdate).toHaveBeenCalledTimes(1);
+    });
+
+    it('eliminarla «ya hecha» sigue rechazándose: no es una orden que el sistema vuelva a crear', async () => {
+      ordenTrabajoFindUnique.mockResolvedValue(MANUAL);
+
+      await expect(
+        service.remove(
+          'orden_man',
+          { yaHecha: true, lecturaMantencion: 2_590 },
+          MOCK_MANTENEDOR,
+        ),
+      ).rejects.toThrow(BadRequestException);
+      expect(ordenTrabajoDelete).not.toHaveBeenCalled();
+      expect(recordCreateMany).not.toHaveBeenCalled();
+    });
+
+    describe('liviano en km sin pauta', () => {
+      const MANUAL_LIVIANO = {
+        ...MANUAL,
+        equipoId: 'CM-010',
+        titulo: 'Mantencion',
+      };
+      const SERVICIO_ANTERIOR: Registro = {
+        equipmentId: 'eq_liv',
+        milestone: 10_000,
+        cycle: 2,
+        counterAt: 30_500,
+        doneAt: new Date('2026-10-01T12:00:00.000Z'),
+        ordenId: null,
+      };
+
+      beforeEach(() => {
+        conEquipo(CAMIONETA);
+        planFindUnique.mockResolvedValue(null);
+        conRegistros([]);
+        recordCount.mockResolvedValue(2);
+      });
+
+      it('escribe el servicio (ancla) como la orden de servicio del liviano', async () => {
+        await cerrar(MANUAL_LIVIANO, 31_000);
+
+        expect(recordCreate).toHaveBeenCalledWith({
+          data: {
+            equipmentId: 'eq_liv',
+            planItemId: null,
+            kind: 'SERVICIO',
+            milestone: 10_000,
+            cycle: 3,
+            description: 'Mantencion',
+            counterAt: 31_000,
+            doneById: MOCK_MANTENEDOR.id,
+            doneByName: MOCK_MANTENEDOR.name,
+            ordenId: 'orden_man',
+          },
+        });
+        expect(ordenTrabajoUpdateMany).not.toHaveBeenCalled();
+        // Un liviano sin pauta no tiene hito que dejarle a la orden.
+        expect(ordenTrabajoUpdate).toHaveBeenCalledTimes(1);
+      });
+
+      it('cancela TODAS las órdenes de servicio abiertas del liviano', async () => {
+        ordenTrabajoFindMany.mockResolvedValue([
+          {
+            id: 'orden_liv',
+            origenDetalle: 'Livianos: mantención de 30.000 km',
+          },
+          {
+            id: 'orden_liv2',
+            origenDetalle: 'Livianos: mantención de 20.000 km',
+          },
+        ]);
+
+        await cerrar(MANUAL_LIVIANO, 31_000);
+
+        expect(ordenTrabajoFindMany).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: {
+              id: { not: 'orden_man' },
+              equipoId: { in: ['eq_liv', 'CM-010'] },
+              origen: 'PREVENTIVO',
+              estado: ABIERTAS,
+              tipo: 'PREVENTIVA',
+              origenDetalle: { startsWith: 'Livianos: ' },
+            },
+          }),
+        );
+        expect(recordCreate).toHaveBeenCalled();
+        expect(ordenTrabajoUpdateMany).toHaveBeenCalledWith(
+          cancelacion(
+            'orden_liv',
+            'Livianos: mantención de 30.000 km',
+            'Mantencion',
+          ),
+        );
+        expect(ordenTrabajoUpdateMany).toHaveBeenCalledWith(
+          cancelacion(
+            'orden_liv2',
+            'Livianos: mantención de 20.000 km',
+            'Mantencion',
+          ),
+        );
+      });
+
+      it('si OTRA orden cerró el último servicio después de crear la manual no escribe otro ni cancela', async () => {
+        conRegistros([
+          {
+            ...SERVICIO_ANTERIOR,
+            doneAt: new Date('2026-11-25T12:00:00.000Z'),
+            ordenId: 'orden_liv',
+          },
+        ]);
+        otras = {
+          orden_liv: completada('2026-11-25T12:00:00.000Z', {
+            origenDetalle: 'Livianos: mantención de 30.000 km',
+          }),
+        };
+        ordenTrabajoFindMany.mockResolvedValue([
+          {
+            id: 'orden_liv2',
+            origenDetalle: 'Livianos: mantención de 40.000 km',
+          },
+        ]);
+
+        await cerrar(MANUAL_LIVIANO, 31_000);
+
+        expect(recordCreate).not.toHaveBeenCalled();
+        expect(ordenTrabajoUpdateMany).not.toHaveBeenCalled();
+      });
+
+      it('un servicio sin orden marcado después de crear la manual no la frena', async () => {
+        conRegistros([
+          {
+            ...SERVICIO_ANTERIOR,
+            doneAt: new Date('2026-11-25T12:00:00.000Z'),
+          },
+        ]);
+
+        await cerrar(MANUAL_LIVIANO, 31_000);
+
+        expect(recordCreate).toHaveBeenCalled();
+      });
+
+      it('el kilometraje no puede quedar antes que el servicio anterior → 400', async () => {
+        conRegistros([SERVICIO_ANTERIOR]);
+
+        await expect(cerrar(MANUAL_LIVIANO, 30_000)).rejects.toThrow(
+          BadRequestException,
+        );
+        expect(recordCreate).not.toHaveBeenCalled();
+        expect(ordenTrabajoUpdateMany).not.toHaveBeenCalled();
+      });
     });
   });
 

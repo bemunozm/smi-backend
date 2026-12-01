@@ -153,8 +153,15 @@ export function assertLecturaNoBajaDeAnterior(
   }
 }
 
+/**
+ * Cómo empieza el `origenDetalle` de las órdenes que crea el aviso de la pauta
+ * (`MaintenancePlansService.checkAlert`): «Pauta: 250 h · ciclo 2». Las
+ * PREVENTIVAS que el taller crea a mano no lo llevan.
+ */
+export const PAUTA_ORIGEN_PREFIX = 'Pauta: ';
+
 /** Las órdenes que siguen en el tablero del taller (no cerradas ni canceladas). */
-const ESTADOS_ABIERTOS: EstadoOT[] = [
+export const ESTADOS_ABIERTOS: EstadoOT[] = [
   EstadoOT.PENDIENTE,
   EstadoOT.ASIGNADA,
   EstadoOT.EN_PROCESO,
