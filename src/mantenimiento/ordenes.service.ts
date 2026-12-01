@@ -610,6 +610,7 @@ export class OrdenesService {
             titulo: dto.titulo,
           },
           lecturaMantencion: dto.lecturaMantencion,
+          incluirManual: dto.isScheduledService === true,
           equipo,
           editor,
         });
@@ -701,6 +702,7 @@ export class OrdenesService {
         this.prisma,
         ordenAnterior,
         dto.lecturaMantencion,
+        { incluirManual: dto.isScheduledService === true },
       );
     }
     const equipo = await this.resolverEquipoACerrar(
@@ -741,6 +743,7 @@ export class OrdenesService {
           vigente,
           data: { estado: EstadoOT.COMPLETADA },
           lecturaMantencion: dto.lecturaMantencion,
+          incluirManual: dto.isScheduledService === true,
           equipo,
           editor,
         });
@@ -869,6 +872,9 @@ export class OrdenesService {
         titulo?: string;
       };
       lecturaMantencion?: number;
+      /** Una PREVENTIVA manual declarada como la mantención de la pauta
+       * (`isScheduledService`): solo así mueve el último cambio. */
+      incluirManual?: boolean;
       equipo: EquipoACerrar | null;
       editor: Editor;
     },
@@ -896,6 +902,7 @@ export class OrdenesService {
         ordenAnterior,
         cambio.lecturaMantencion,
         editor,
+        { incluirManual: cambio.incluirManual === true },
       );
     }
 
@@ -1379,7 +1386,9 @@ export class OrdenesService {
    *
    * Cualquier otra orden no mueve el ancla (no se sabe a qué hito
    * corresponde) y la lectura se ignora. Va en la transacción del cierre.
-   * `incluirManual: false` (eliminar «ya hecha») no cuenta las manuales.
+   * Las manuales cuentan solo con `incluirManual: true` (el mantenedor la
+   * declaró como la mantención de la pauta, `isScheduledService`); eliminar
+   * «ya hecha» nunca las cuenta.
    */
   private async aplicarLecturaCierre(
     tx: Prisma.TransactionClient,
@@ -1550,9 +1559,11 @@ export class OrdenesService {
    * Null = la orden no mueve el ancla.
    *
    * Una PREVENTIVA hecha a mano (sin hito de la pauta, ni servicio de
-   * liviano) cuenta como la próxima mantención del equipo (decisión del
-   * cliente, 01/12/2026: el taller las crea a mano y la pizarra seguía
-   * mostrando la mantención pendiente):
+   * liviano) que el mantenedor declara como la mantención de la pauta
+   * (`isScheduledService`, que llega como `incluirManual`) cuenta como la
+   * próxima mantención del equipo (decisión del cliente, 01/12/2026: el
+   * taller las crea a mano y la pizarra seguía mostrando la mantención
+   * pendiente; los chequeos también nacen PREVENTIVA y no cuentan):
    * - Con pauta, el próximo hito que muestra la pizarra
    *   (`computeMaintenanceStatus` desde el último cambio; sin él, con la
    *   lectura de la mantención). Una orden de la pauta abierta presta su hito
@@ -1580,7 +1591,10 @@ export class OrdenesService {
       orden.tipo === TipoOT.PREVENTIVA &&
       (orden.origenDetalle?.startsWith(LIGHT_SERVICE_ORIGEN_PREFIX) ?? false);
     const manual =
-      (opciones.incluirManual ?? true) &&
+      // Solo si el mantenedor la declaró como la mantención de la pauta
+      // (`isScheduledService`): un chequeo creado como PREVENTIVA no mueve
+      // la pizarra (pedido del cliente, 01/12/2026).
+      opciones.incluirManual === true &&
       !pautaPropia &&
       !servicioLiviano &&
       orden.tipo === TipoOT.PREVENTIVA &&
