@@ -1366,6 +1366,12 @@ model OrdenTrabajo {
   /// ciclo (`MaintenanceRecord`) sin tener que parsear `origenDetalle`.
   pautaMilestone Int?           @map("pauta_milestone")
   pautaCycle     Int?           @map("pauta_cycle")
+  /// Cuándo pasó a COMPLETADA: se escribe SOLO en ese cruce (una «mantención
+  /// anterior» nace completada: su creación). Al salir de COMPLETADA vuelve a
+  /// nulo. No es `updatedAt`, que lo renuevan escrituras ajenas al cierre
+  /// (renombre del código del equipo, título, reintentos). Lo usa el cierre de
+  /// una preventiva manual para saber si otra orden ya cerró su mantención.
+  completedAt   DateTime?      @map("completed_at")
   tareas         TareaOT[]
   intervenciones Intervencion[]
   createdAt      DateTime       @default(now())

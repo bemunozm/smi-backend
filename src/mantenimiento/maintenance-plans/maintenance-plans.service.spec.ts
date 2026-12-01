@@ -1316,6 +1316,46 @@ describe('MaintenancePlansService', () => {
         expect(prisma.$transaction).not.toHaveBeenCalled();
       });
 
+      it('una preventiva hecha a mano (hito supuesto al cerrarla) sí cambia de hito, y la orden con él', async () => {
+        conOrden('ot_manual');
+        prisma.ordenTrabajo.findUnique.mockResolvedValue({
+          id: 'ot_manual',
+          titulo: 'MANTENCION PREVENTIVA',
+          tipo: 'PREVENTIVA',
+          origen: 'PREVENTIVO',
+          origenDetalle: null,
+          tareas: [{ id: 't3', hechaPorNombre: 'Pedro' }],
+        });
+
+        await service.correctLastChange(
+          'e1',
+          { doneAt: '2026-11-10', counterAt: 2_050, milestone: 1000 },
+          editor,
+        );
+
+        expect(prisma.maintenanceRecord.createMany).toHaveBeenCalledWith({
+          data: [
+            expect.objectContaining({
+              planItemId: 'i0',
+              cycle: 2,
+              milestone: 1000,
+              ordenId: 'ot_manual',
+            }),
+            expect.objectContaining({
+              planItemId: 'i1',
+              cycle: 2,
+              milestone: 1000,
+              ordenId: 'ot_manual',
+            }),
+          ],
+        });
+        // La orden sigue contando el mismo hito que sus registros.
+        expect(prisma.ordenTrabajo.update).toHaveBeenCalledWith({
+          where: { id: 'ot_manual' },
+          data: { pautaCycle: 2, pautaMilestone: 1000 },
+        });
+      });
+
       it('sin orden ligada, rechaza otro hito si lo respalda una orden del aviso cerrada', async () => {
         conAnclas();
         prisma.ordenTrabajo.findFirst.mockResolvedValueOnce({ id: 'ot_vieja' });
