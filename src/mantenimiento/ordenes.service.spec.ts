@@ -2382,7 +2382,14 @@ describe('OrdenesService', () => {
       ...extra,
     });
 
-    const cerrar = (o: Record<string, unknown>, lecturaMantencion?: number) => {
+    /** Cierra la orden por PATCH. Por defecto el mantenedor la declara como
+     * la mantención de la pauta (`isScheduledService: true`). */
+    const cerrar = (
+      o: Record<string, unknown>,
+      lecturaMantencion?: number,
+      // `null`: el campo no viaja (cliente viejo o cierre encolado offline).
+      isScheduledService: boolean | null = true,
+    ) => {
       porId(o);
       ordenTrabajoUpdate.mockImplementation(
         (args: { data: Record<string, unknown> }) =>
@@ -2393,6 +2400,7 @@ describe('OrdenesService', () => {
         {
           estado: 'COMPLETADA',
           ...(lecturaMantencion != null ? { lecturaMantencion } : {}),
+          ...(isScheduledService !== null ? { isScheduledService } : {}),
         },
         MOCK_MANTENEDOR,
       );
@@ -2915,7 +2923,11 @@ describe('OrdenesService', () => {
 
       await service.update(
         'orden_man',
-        { estado: 'COMPLETADA', lecturaMantencion: 2_590 },
+        {
+          estado: 'COMPLETADA',
+          lecturaMantencion: 2_590,
+          isScheduledService: true,
+        },
         MOCK_MANTENEDOR,
       );
 
@@ -2925,6 +2937,7 @@ describe('OrdenesService', () => {
     });
 
     it('«Finalizar tarea» (cierre atómico) también la cuenta como el próximo hito', async () => {
+      const isScheduledService = true;
       const intervencionId = '7f1c2a3b-4d5e-4f60-8a71-9b8c7d6e5f41';
       ordenTrabajoFindUnique.mockResolvedValue(MANUAL);
       ordenTrabajoUpdate.mockImplementation(
@@ -2954,6 +2967,7 @@ describe('OrdenesService', () => {
           detalle: 'Mantención de 500 h',
           lecturaMantencion: 2_590,
           equipmentStatus: 'OPERATIONAL',
+          isScheduledService,
         },
         MOCK_MANTENEDOR,
       );
@@ -2968,6 +2982,132 @@ describe('OrdenesService', () => {
       expect(ordenTrabajoUpdate).toHaveBeenCalledWith({
         where: { id: 'orden_man' },
         data: { pautaCycle: 3, pautaMilestone: 500 },
+      });
+    });
+
+    describe('sin declararla como la mantención de la pauta (isScheduledService)', () => {
+      /** Nada del cierre manual: ni registros, ni hito, ni cancelaciones. */
+      const expectComoAntes = () => {
+        expect(recordCreateMany).not.toHaveBeenCalled();
+        expect(recordUpdateMany).not.toHaveBeenCalled();
+        expect(recordCreate).not.toHaveBeenCalled();
+        expect(ordenTrabajoUpdateMany).not.toHaveBeenCalled();
+        expect(ordenTrabajoFindMany).not.toHaveBeenCalled();
+        expect(planFindUnique).not.toHaveBeenCalled();
+        // Solo la escritura del cierre, sin hito para la orden.
+        expect(ordenTrabajoUpdate).toHaveBeenCalledTimes(1);
+        expect(ordenTrabajoUpdate).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ estado: 'COMPLETADA' }) as unknown,
+          }),
+        );
+      };
+
+      it.each([
+        ['sin el campo (clientes viejos y cierres encolados offline)', null],
+        ['en false (un «Chequeo general»)', false],
+      ])('%s: un equipo con pauta queda como antes', async (_caso, flag) => {
+        ordenTrabajoFindMany.mockResolvedValue([
+          delAviso('orden_aviso', 3, 500),
+        ]);
+
+        await cerrar({ ...MANUAL, titulo: 'Chequeo general' }, 2_590, flag);
+
+        expectComoAntes();
+      });
+
+      it('en false, un liviano en km sin pauta no escribe servicio', async () => {
+        conEquipo(CAMIONETA);
+        planFindUnique.mockResolvedValue(null);
+
+        await cerrar(
+          {
+            ...MANUAL,
+            equipoId: 'CM-010',
+            titulo: 'Chequeo de sistema de refrigeracion',
+          },
+          31_000,
+          false,
+        );
+
+        expectComoAntes();
+      });
+
+      it('sin el campo, la lectura no se valida (no hay ancla que mover)', async () => {
+        // Mayor que la actual: con la declaración sería un 400.
+        await expect(cerrar(MANUAL, 9_999, null)).resolves.toBeDefined();
+        expectComoAntes();
+      });
+
+      it('«Finalizar tarea» sin el campo tampoco mueve la pizarra', async () => {
+        const intervencionId = '7f1c2a3b-4d5e-4f60-8a71-9b8c7d6e5f43';
+        porId(MANUAL);
+        ordenTrabajoUpdate.mockImplementation(
+          (args: { data: Record<string, unknown> }) =>
+            Promise.resolve({ ...MANUAL, ...args.data }),
+        );
+        intervencionCreate.mockResolvedValue({
+          id: intervencionId,
+          ordenId: 'orden_man',
+          tipo: 'PREVENTIVA',
+          detalle: 'Chequeo general',
+          horasHombre: null,
+          horometro: null,
+          fotoKey: null,
+          fotos: [],
+          soloLectura: false,
+          fecha: new Date('2026-11-30T12:00:00.000Z'),
+          realizadaPorId: MOCK_MANTENEDOR.id,
+          insumos: [],
+        });
+
+        await service.finalizar(
+          'orden_man',
+          {
+            id: intervencionId,
+            tipo: 'PREVENTIVA',
+            detalle: 'Chequeo general',
+            lecturaMantencion: 2_590,
+            equipmentStatus: 'OPERATIONAL',
+          },
+          MOCK_MANTENEDOR,
+        );
+
+        expectComoAntes();
+      });
+
+      it('una orden de la pauta cuenta siempre: el campo en false se ignora', async () => {
+        porId({ ...MOCK_PREVENTIVA, equipoId: 'SEM 01', estado: 'EN_PROCESO' });
+        ordenTrabajoUpdate.mockResolvedValue({
+          ...MOCK_PREVENTIVA,
+          estado: 'COMPLETADA',
+        });
+        planItemFindMany.mockResolvedValue([
+          { id: 'item_a', description: 'Cambio de aceite', kind: 'LUBRICANTE' },
+        ]);
+
+        await service.update(
+          'orden_prev',
+          {
+            estado: 'COMPLETADA',
+            lecturaMantencion: 2_590,
+            isScheduledService: false,
+          },
+          MOCK_MANTENEDOR,
+        );
+
+        expect(recordCreateMany).toHaveBeenCalled();
+        expect(recordUpdateMany).toHaveBeenCalled();
+      });
+
+      it('en true sobre una CORRECTIVA se ignora (no se rechaza el cierre)', async () => {
+        await cerrar(
+          { ...MANUAL, tipo: 'CORRECTIVA', origen: 'MANUAL' },
+          2_590,
+          true,
+        );
+
+        expectComoAntes();
       });
     });
 

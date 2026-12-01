@@ -5,6 +5,7 @@ import { validate } from 'class-validator';
 
 import { CreateIntervencionDto } from './create-intervencion.dto';
 import { FinalizarOrdenDto } from './finalizar-orden.dto';
+import { UpdateOrdenDto } from './update-orden.dto';
 
 const ID = '7f1c2a3b-4d5e-4f60-8a71-9b8c7d6e5f40';
 
@@ -56,6 +57,14 @@ describe('FinalizarOrdenDto', () => {
     ]);
   });
 
+  it('isScheduledService es opcional y booleano', async () => {
+    expect(await errores(base({ isScheduledService: true }))).toEqual([]);
+    expect(await errores(base({ isScheduledService: false }))).toEqual([]);
+    expect(await errores(base({ isScheduledService: 'si' }))).toEqual([
+      'isScheduledService',
+    ]);
+  });
+
   it('valida los campos de la intervención (insumos anidados)', async () => {
     expect(await errores(base({ detalle: '' }))).toEqual(['detalle']);
     expect(
@@ -90,5 +99,22 @@ describe('FinalizarOrdenDto', () => {
       fotoKeys: Array.from({ length: 11 }, (_, i) => `tmp/u1/${i}.jpg`),
     });
     expect((await validate(dto)).map((e) => e.property)).toEqual(['fotoKeys']);
+  });
+});
+
+describe('UpdateOrdenDto', () => {
+  const erroresUpdate = async (body: Record<string, unknown>) =>
+    (await validate(plainToInstance(UpdateOrdenDto, body))).map(
+      (e) => e.property,
+    );
+
+  it('isScheduledService es opcional y booleano', async () => {
+    expect(await erroresUpdate({ estado: 'COMPLETADA' })).toEqual([]);
+    expect(
+      await erroresUpdate({ estado: 'COMPLETADA', isScheduledService: true }),
+    ).toEqual([]);
+    expect(
+      await erroresUpdate({ estado: 'COMPLETADA', isScheduledService: 1 }),
+    ).toEqual(['isScheduledService']);
   });
 });
