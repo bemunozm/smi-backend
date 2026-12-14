@@ -24,6 +24,7 @@ export const DOMAIN_EVENTS = {
   LIGHT_SERVICE_DUE: 'light-service.due',
   PREVENTIVE_SERVICE_DUE: 'preventive-service.due',
   SHIFT_ENDED_WITH_OPEN_CARDS: 'shift.open-cards',
+  SHIFT_OPEN_CARDS_OVERDUE: 'shift.open-cards-overdue',
   FUEL_LOADED: 'fuel.loaded',
 } as const;
 
@@ -251,4 +252,15 @@ export interface ShiftEndedWithOpenCardsEvent {
   shiftType: string;
   /** Códigos de los pesados que siguen abiertos (`CA-011`), ordenados. */
   equipmentCodes: string[];
+}
+
+/**
+ * Emitido por `ShiftEndRemindersService` cuando, pasado un plazo desde el fin
+ * del turno, sus pesados SIGUEN abiertos: el primer aviso no bastó (a menudo
+ * porque el supervisor los cerró sin señal y el cierre sigue guardado en su
+ * teléfono). Se insiste al supervisor y se avisa al administrador.
+ */
+export interface ShiftOpenCardsOverdueEvent extends ShiftEndedWithOpenCardsEvent {
+  /** Nombre del supervisor, para el aviso al administrador. */
+  supervisorName: string | null;
 }

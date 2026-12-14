@@ -46,6 +46,7 @@ describe('hasShiftEnded', () => {
 describe('ShiftEndRemindersService', () => {
   const prisma = {
     shift: { findMany: jest.fn(), updateMany: jest.fn() },
+    user: { findUnique: jest.fn() },
   };
   const events = { emit: jest.fn() };
   let service: ShiftEndRemindersService;
@@ -130,5 +131,83 @@ describe('ShiftEndRemindersService', () => {
     ).resolves.toBe(0);
 
     expect(events.emit).not.toHaveBeenCalled();
+  });
+
+  describe('segundo aviso (turno terminado hace más de 2 h)', () => {
+    const nocturno = () =>
+      turno({
+        date: new Date(Date.UTC(2026, 11, 13)),
+        type: 'NOCTURNO',
+        cards: [
+          { equipo: { internalCode: 'SEM 06' } },
+          { equipo: { internalCode: 'SEM 03' } },
+        ],
+      });
+
+    beforeEach(() => {
+      prisma.user.findUnique.mockResolvedValue({ name: ' Johan Ibaceta ' });
+    });
+
+    it('busca turnos recientes sin escalar con PESADOS abiertos', async () => {
+      prisma.shift.findMany.mockResolvedValue([]);
+
+      await service.checkOverdueShifts(santiago('2026-12-14T10:05:00'));
+
+      const [{ where }] = prisma.shift.findMany.mock.calls[0] as [
+        { where: Record<string, unknown> },
+      ];
+      expect(where).toEqual({
+        openCardsEscalatedAt: null,
+        date: { gte: new Date(Date.UTC(2026, 11, 12)) },
+        cards: {
+          some: { valorFinal: null, equipo: { equipmentClass: 'HEAVY' } },
+        },
+      });
+    });
+
+    it('antes de las 2 h del fin del turno no insiste', async () => {
+      prisma.shift.findMany.mockResolvedValue([nocturno()]);
+
+      await expect(
+        service.checkOverdueShifts(santiago('2026-12-14T09:59:00')),
+      ).resolves.toBe(0);
+
+      expect(prisma.shift.updateMany).not.toHaveBeenCalled();
+      expect(events.emit).not.toHaveBeenCalled();
+    });
+
+    it('pasadas las 2 h, escala una vez con el nombre del supervisor', async () => {
+      prisma.shift.findMany.mockResolvedValue([nocturno()]);
+      const now = santiago('2026-12-14T10:00:00');
+
+      await expect(service.checkOverdueShifts(now)).resolves.toBe(1);
+
+      expect(prisma.shift.updateMany).toHaveBeenCalledWith({
+        where: { id: 'shift_1', openCardsEscalatedAt: null },
+        data: { openCardsEscalatedAt: now },
+      });
+      expect(events.emit).toHaveBeenCalledWith(
+        DOMAIN_EVENTS.SHIFT_OPEN_CARDS_OVERDUE,
+        {
+          supervisorId: 'sup_1',
+          supervisorName: 'Johan Ibaceta',
+          shiftId: 'shift_1',
+          shiftDate: '2026-12-13',
+          shiftType: 'NOCTURNO',
+          equipmentCodes: ['SEM 03', 'SEM 06'],
+        },
+      );
+    });
+
+    it('si otra instancia ya lo escaló, no repite', async () => {
+      prisma.shift.findMany.mockResolvedValue([nocturno()]);
+      prisma.shift.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(
+        service.checkOverdueShifts(santiago('2026-12-14T11:00:00')),
+      ).resolves.toBe(0);
+
+      expect(events.emit).not.toHaveBeenCalled();
+    });
   });
 });

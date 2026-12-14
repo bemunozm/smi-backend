@@ -942,6 +942,11 @@ model Shift {
   /// aviso sale una sola vez por turno.
   openCardsReminderSentAt DateTime? @map("open_cards_reminder_sent_at")
 
+  /// Cuándo se insistió (supervisor + administrador) porque, pasado
+  /// `OVERDUE_AFTER_MS` desde el fin del turno, sus pesados seguían abiertos.
+  /// `null` = no se insistió: sale una sola vez por turno.
+  openCardsEscalatedAt DateTime? @map("open_cards_escalated_at")
+
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 

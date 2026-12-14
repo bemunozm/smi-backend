@@ -17,6 +17,7 @@ import type {
   ChecklistSubmittedEvent,
   RecordEditedEvent,
   ShiftEndedWithOpenCardsEvent,
+  ShiftOpenCardsOverdueEvent,
   ShiftExitReportSentEvent,
   FuelLoadedEvent,
 } from '../common/events/domain-events';
@@ -125,12 +126,22 @@ export function buildItemLowStockTemplate(
   };
 }
 
+/** «turno nocturno del 13-12-2026». */
+function turnoDelDia(shiftType: string, shiftDate: string): string {
+  const turnoLegible = shiftType === 'DIURNO' ? 'diurno' : 'nocturno';
+  const [anio, mes, dia] = shiftDate.split('-');
+  return `turno ${turnoLegible} del ${dia}-${mes}-${anio}`;
+}
+
+/** El servidor no distingue «no lo cerró» de «lo cerró sin señal y el cierre
+ * sigue en su teléfono»: el aviso cubre los dos casos. */
+const SI_YA_LOS_CERRASTE =
+  'Si ya los cerraste sin señal, abre la app con internet y espera a que diga «Todo sincronizado»: el cierre sigue guardado en tu teléfono.';
+
 /** `shift.open-cards` → solo al supervisor dueño del turno (`createForUser`). */
 export function buildShiftEndedWithOpenCardsTemplate(
   event: ShiftEndedWithOpenCardsEvent,
 ): NotificationTemplate {
-  const turnoLegible = event.shiftType === 'DIURNO' ? 'diurno' : 'nocturno';
-  const [anio, mes, dia] = event.shiftDate.split('-');
   const codigos = event.equipmentCodes.join(', ');
   const cuantos =
     event.equipmentCodes.length === 1
@@ -143,8 +154,51 @@ export function buildShiftEndedWithOpenCardsTemplate(
         ? 'Terminó tu turno con un equipo abierto'
         : 'Terminó tu turno con equipos abiertos',
     cuerpo:
-      `${cuantos} del turno ${turnoLegible} del ${dia}-${mes}-${anio}. ` +
-      'Ciérralos con el horómetro final: mientras sigan abiertos, el turno siguiente no los puede registrar.',
+      `${cuantos} del ${turnoDelDia(event.shiftType, event.shiftDate)}. ` +
+      'Ciérralos con el horómetro final: mientras sigan abiertos, el turno siguiente no los puede registrar. ' +
+      SI_YA_LOS_CERRASTE,
+  };
+}
+
+/** Segundo aviso al supervisor: mismo `tipo` que el primero (misma pantalla
+ * al tocarlo), con el texto de que ya pasaron horas. */
+export function buildShiftOpenCardsOverdueSupervisorTemplate(
+  event: ShiftOpenCardsOverdueEvent,
+): NotificationTemplate {
+  const codigos = event.equipmentCodes.join(', ');
+  return {
+    tipo: DOMAIN_EVENTS.SHIFT_ENDED_WITH_OPEN_CARDS,
+    titulo:
+      event.equipmentCodes.length === 1
+        ? 'Sigue abierto un equipo de tu turno'
+        : 'Siguen abiertos equipos de tu turno',
+    cuerpo:
+      `${codigos} del ${turnoDelDia(event.shiftType, event.shiftDate)} ` +
+      `${event.equipmentCodes.length === 1 ? 'sigue abierto' : 'siguen abiertos'} en el sistema y el turno siguiente no los puede usar. ` +
+      SI_YA_LOS_CERRASTE,
+  };
+}
+
+/** `shift.open-cards-overdue` → al administrador: pesados de un turno que
+ * terminó hace horas siguen abiertos. Solo in-app + push (sin correo). */
+export const SHIFT_OPEN_CARDS_OVERDUE_ROLES: readonly Role[] = [ROLES.ADMIN];
+
+export function buildShiftOpenCardsOverdueAdminTemplate(
+  event: ShiftOpenCardsOverdueEvent,
+): NotificationTemplate {
+  const codigos = event.equipmentCodes.join(', ');
+  const quien = event.supervisorName ?? 'el supervisor';
+  return {
+    tipo: DOMAIN_EVENTS.SHIFT_OPEN_CARDS_OVERDUE,
+    titulo:
+      event.equipmentCodes.length === 1
+        ? `${codigos} sigue abierto a nombre de ${quien}`
+        : `${event.equipmentCodes.length} equipos siguen abiertos a nombre de ${quien}`,
+    cuerpo:
+      `${codigos} del ${turnoDelDia(event.shiftType, event.shiftDate)} ` +
+      `${event.equipmentCodes.length === 1 ? 'sigue abierto' : 'siguen abiertos'}: el turno siguiente no los puede registrar. ` +
+      `Puede que ${quien} los haya cerrado sin señal y el cierre siga en su teléfono: pídele que abra la app con internet. ` +
+      'Si no los cerró, puedes cerrarlos desde Flota.',
   };
 }
 

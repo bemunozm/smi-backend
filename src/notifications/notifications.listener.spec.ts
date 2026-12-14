@@ -324,13 +324,56 @@ describe('NotificationsListener', () => {
       titulo: 'Terminó tu turno con equipos abiertos',
       cuerpo:
         'Te quedaron abiertos 2 equipos (CA-11, EX-02) del turno diurno del 13-11-2026. ' +
-        'Ciérralos con el horómetro final: mientras sigan abiertos, el turno siguiente no los puede registrar.',
+        'Ciérralos con el horómetro final: mientras sigan abiertos, el turno siguiente no los puede registrar. ' +
+        'Si ya los cerraste sin señal, abre la app con internet y espera a que diga «Todo sincronizado»: el cierre sigue guardado en tu teléfono.',
       data: {
         shiftId: 'shift_1',
         shiftDate: '2026-11-13',
         shiftType: 'DIURNO',
       },
     });
+  });
+
+  it('shift.open-cards-overdue insiste al supervisor y avisa al administrador (sin correo, sin él mismo)', async () => {
+    await listener.onShiftOpenCardsOverdue({
+      supervisorId: 'sup_1',
+      supervisorName: 'Johan Ibaceta',
+      shiftId: 'shift_1',
+      shiftDate: '2026-12-13',
+      shiftType: 'NOCTURNO',
+      equipmentCodes: ['SEM 03', 'SEM 06'],
+    });
+
+    expect(createForUser).toHaveBeenCalledWith('sup_1', {
+      tipo: 'shift.open-cards',
+      titulo: 'Siguen abiertos equipos de tu turno',
+      cuerpo:
+        'SEM 03, SEM 06 del turno nocturno del 13-12-2026 siguen abiertos en el sistema y el turno siguiente no los puede usar. ' +
+        'Si ya los cerraste sin señal, abre la app con internet y espera a que diga «Todo sincronizado»: el cierre sigue guardado en tu teléfono.',
+      data: {
+        shiftId: 'shift_1',
+        shiftDate: '2026-12-13',
+        shiftType: 'NOCTURNO',
+      },
+    });
+    expect(createForRoles).toHaveBeenCalledWith(
+      ['ADMIN'],
+      {
+        tipo: 'shift.open-cards-overdue',
+        titulo: '2 equipos siguen abiertos a nombre de Johan Ibaceta',
+        cuerpo:
+          'SEM 03, SEM 06 del turno nocturno del 13-12-2026 siguen abiertos: el turno siguiente no los puede registrar. ' +
+          'Puede que Johan Ibaceta los haya cerrado sin señal y el cierre siga en su teléfono: pídele que abra la app con internet. ' +
+          'Si no los cerró, puedes cerrarlos desde Flota.',
+        data: {
+          shiftId: 'shift_1',
+          shiftDate: '2026-12-13',
+          shiftType: 'NOCTURNO',
+          equipmentCodes: ['SEM 03', 'SEM 06'],
+        },
+      },
+      { excludeUserIds: ['sup_1'], email: false },
+    );
   });
 
   describe('shift.exit-report', () => {

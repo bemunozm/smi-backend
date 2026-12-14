@@ -524,6 +524,42 @@ describe('ShiftsService', () => {
       }
     });
 
+    it('EQUIPMENT_BUSY de un turno que ya terminó: sugiere que el cierre puede estar sin enviar', async () => {
+      tx.registroHorometro.findFirst.mockResolvedValue({
+        supervisorId: 'otro_sup',
+        fecha: new Date('2026-09-28T00:51:00.000Z'),
+        turno: 'NOCTURNO',
+      });
+      tx.user.findUnique.mockResolvedValue({ name: 'Johan Ibaceta' });
+
+      await expect(service.openCard(dto, session)).rejects.toThrow(
+        /abierta por Johan Ibaceta .*de un turno que ya terminó\. Si ya la cerró sin señal, pídele que abra la app con internet/,
+      );
+    });
+
+    it('EQUIPMENT_BUSY del turno que corre ahora: solo con quién y desde cuándo', async () => {
+      const ahora = new Date();
+      const hora = Number(
+        new Intl.DateTimeFormat('en-US', {
+          timeZone: 'America/Santiago',
+          hour: '2-digit',
+          hourCycle: 'h23',
+        }).format(ahora),
+      );
+      tx.registroHorometro.findFirst.mockResolvedValue({
+        supervisorId: 'otro_sup',
+        fecha: ahora,
+        turno: hora >= 8 && hora < 20 ? 'DIURNO' : 'NOCTURNO',
+      });
+      tx.user.findUnique.mockResolvedValue({ name: 'Ana Torres' });
+
+      const error = await service
+        .openCard(dto, session)
+        .catch((e: unknown) => e);
+      expect((error as ConflictException).message).toContain('Ana Torres');
+      expect((error as ConflictException).message).not.toContain('ya terminó');
+    });
+
     it('P2002 en el create: si la tarjeta releída afuera es mía, la devuelve (200)', async () => {
       tx.registroHorometro.create.mockImplementation(() => {
         throw prismaError('P2002');
