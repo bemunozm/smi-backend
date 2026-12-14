@@ -78,6 +78,7 @@ import {
   assertShiftDateWithinWindow,
   formatDateOnly,
   fuelDateForShiftDay,
+  hasShiftEnded,
   isPastShift,
   parseDateOnlyUtc,
   shiftDayOf,
@@ -575,7 +576,7 @@ export class ShiftsService {
         // el P2002 más abajo.
         const abierta = await tx.registroHorometro.findFirst({
           where: { equipoId: dto.equipoId, valorFinal: null },
-          select: { supervisorId: true, fecha: true },
+          select: { supervisorId: true, fecha: true, turno: true },
         });
         if (abierta) {
           const supervisorName = await this.resolveSupervisorName(
@@ -583,7 +584,7 @@ export class ShiftsService {
             abierta.supervisorId,
           );
           throw new ConflictException({
-            message: this.buildBusyMessage(supervisorName, abierta.fecha),
+            message: this.buildBusyMessage(supervisorName, abierta),
             code: ERROR_CODES.EQUIPMENT_BUSY,
           });
         }
@@ -1939,7 +1940,7 @@ export class ShiftsService {
       if (actual.valorFinal == null) {
         const abierta = await tx.registroHorometro.findFirst({
           where: { equipoId: dto.equipoId, valorFinal: null },
-          select: { supervisorId: true, fecha: true },
+          select: { supervisorId: true, fecha: true, turno: true },
         });
         if (abierta) {
           const supervisorName = await this.resolveSupervisorName(
@@ -1947,7 +1948,7 @@ export class ShiftsService {
             abierta.supervisorId,
           );
           throw new ConflictException({
-            message: this.buildBusyMessage(supervisorName, abierta.fecha),
+            message: this.buildBusyMessage(supervisorName, abierta),
             code: ERROR_CODES.EQUIPMENT_BUSY,
           });
         }
@@ -2585,7 +2586,7 @@ export class ShiftsService {
 
     const abierta = await this.prisma.registroHorometro.findFirst({
       where: { equipoId, valorFinal: null },
-      select: { supervisorId: true, fecha: true },
+      select: { supervisorId: true, fecha: true, turno: true },
     });
     const supervisorName = abierta
       ? await this.resolveSupervisorName(this.prisma, abierta.supervisorId)
@@ -2593,7 +2594,7 @@ export class ShiftsService {
 
     throw new ConflictException({
       message: abierta
-        ? this.buildBusyMessage(supervisorName, abierta.fecha)
+        ? this.buildBusyMessage(supervisorName, abierta)
         : 'El equipo ya tiene una tarjeta de turno abierta',
       code: ERROR_CODES.EQUIPMENT_BUSY,
     });
@@ -2757,10 +2758,22 @@ export class ShiftsService {
     return user?.name ?? null;
   }
 
-  private buildBusyMessage(supervisorName: string | null, since: Date): string {
-    return `El equipo ya tiene una tarjeta de turno abierta por ${
-      supervisorName ?? 'otro supervisor'
-    } desde el ${formatBusinessDateTime(since)}`;
+  /**
+   * «Ocupado» con quién y desde cuándo. Si la tarjeta es de un turno que ya
+   * terminó, suma qué hacer: muchas veces el supervisor SÍ la cerró, pero sin
+   * señal, y el cierre sigue guardado en su teléfono (SEM 03/06, 14-12-2026).
+   */
+  private buildBusyMessage(
+    supervisorName: string | null,
+    abierta: { fecha: Date; turno: string },
+    now: Date = new Date(),
+  ): string {
+    const quien = supervisorName ?? 'otro supervisor';
+    const base = `El equipo ya tiene una tarjeta de turno abierta por ${quien} desde el ${formatBusinessDateTime(abierta.fecha)}`;
+    if (!hasShiftEnded(shiftDayOf(abierta.fecha), abierta.turno, now)) {
+      return base;
+    }
+    return `${base}, de un turno que ya terminó. Si ya la cerró sin señal, pídele que abra la app con internet para que se envíe el cierre; si no, que la cierre o avisa al administrador.`;
   }
 
   private buildAlreadyClosedMessage(closedAt: Date | null): string {

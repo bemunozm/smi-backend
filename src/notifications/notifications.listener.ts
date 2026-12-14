@@ -21,6 +21,7 @@ import {
   type ChecklistSubmittedEvent,
   type RecordEditedEvent,
   type ShiftEndedWithOpenCardsEvent,
+  type ShiftOpenCardsOverdueEvent,
   type ShiftExitReportSentEvent,
   type FuelLoadedEvent,
 } from '../common/events/domain-events';
@@ -50,6 +51,9 @@ import {
   buildOrdenAssignedTemplate,
   buildOrdenCompletedTemplate,
   buildShiftEndedWithOpenCardsTemplate,
+  buildShiftOpenCardsOverdueAdminTemplate,
+  buildShiftOpenCardsOverdueSupervisorTemplate,
+  SHIFT_OPEN_CARDS_OVERDUE_ROLES,
   buildShiftExitReportSentTemplate,
   FUEL_LOADED_ROLES,
   buildFuelLoadedTemplate,
@@ -186,6 +190,32 @@ export class NotificationsListener {
         shiftType: event.shiftType,
       },
     });
+  }
+
+  /** Pasadas horas del fin del turno, los pesados siguen abiertos: se insiste
+   * al supervisor (con correo, como el primer aviso) y se avisa al
+   * administrador (in-app + push, sin correo), salvo que sea él mismo. */
+  @OnEvent(DOMAIN_EVENTS.SHIFT_OPEN_CARDS_OVERDUE)
+  async onShiftOpenCardsOverdue(
+    event: ShiftOpenCardsOverdueEvent,
+  ): Promise<void> {
+    const data = {
+      shiftId: event.shiftId,
+      shiftDate: event.shiftDate,
+      shiftType: event.shiftType,
+    };
+    await this.notifications.createForUser(event.supervisorId, {
+      ...buildShiftOpenCardsOverdueSupervisorTemplate(event),
+      data,
+    });
+    await this.notifications.createForRoles(
+      SHIFT_OPEN_CARDS_OVERDUE_ROLES,
+      {
+        ...buildShiftOpenCardsOverdueAdminTemplate(event),
+        data: { ...data, equipmentCodes: event.equipmentCodes },
+      },
+      { excludeUserIds: [event.supervisorId], email: false },
+    );
   }
 
   /** Camioneta que cargó combustible → ADMIN, salvo quien la registró. */
