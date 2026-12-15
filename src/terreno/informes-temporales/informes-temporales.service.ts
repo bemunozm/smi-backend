@@ -286,6 +286,9 @@ export class InformesTemporalesService {
   ): Promise<InformeTemporalResponse> {
     const userId = session.user.id;
     const personal = this.validarPersonal(dto);
+    // N° del papel: se verifica ANTES de cerrar tarjetas, para no dejar un
+    // lote cerrado a medias por un N° ocupado.
+    if (dto.numero != null) await this.assertNumeroLibre(dto.numero);
 
     const cardIds = dto.cierres.map((c) => c.cardId);
     if (new Set(cardIds).size !== cardIds.length) {
@@ -325,30 +328,75 @@ export class InformesTemporalesService {
     });
     await this.assertLoteCuadra(pendientes, cardIds, userId);
 
-    const porId = new Map(pendientes.map((card) => [card.id, card]));
-    for (const { cardId, ...cierre } of dto.cierres) {
-      const card = porId.get(cardId);
-      // Ya cerrada con OTRO `closeClientId` (resto de un lote fallido que el
-      // cliente reenvía con un cierre nuevo): no se vuelve a cerrar, solo se
-      // enlaza. Con el mismo, `closeCard` la devuelve tal cual (idempotente).
-      if (
-        card?.valorFinal != null &&
-        card.closeClientId !== cierre.closeClientId
-      ) {
-        continue;
+    // La foto se reclama ANTES de cerrar tarjetas: un `TMP_KEY_EXPIRED` o una
+    // extensión inválida no debe dejar tarjetas cerradas sin informe. Si algo
+    // falla después (cierre, tx), se suelta.
+    const fotoKey = dto.fotoKey
+      ? await this.storage.claimTmp(dto.fotoKey, userId, 'trabajo-extra-photo')
+      : null;
+    try {
+      const porId = new Map(pendientes.map((card) => [card.id, card]));
+      for (const { cardId, ...cierre } of dto.cierres) {
+        const card = porId.get(cardId);
+        // Ya cerrada con OTRO `closeClientId` (resto de un lote fallido que el
+        // cliente reenvía con un cierre nuevo): no se vuelve a cerrar, solo se
+        // enlaza. Con el mismo, `closeCard` la devuelve tal cual (idempotente).
+        if (
+          card?.valorFinal != null &&
+          card.closeClientId !== cierre.closeClientId
+        ) {
+          continue;
+        }
+        await this.shifts.closeCard(cardId, cierre, session, {
+          viaInforme: true,
+        });
       }
-      await this.shifts.closeCard(cardId, cierre, session, {
-        viaInforme: true,
-      });
-    }
 
-    const enlazar = pendientes.map((card) => card.id);
-    const inicio = new Date(
-      Math.min(...pendientes.map((card) => card.fecha.getTime())),
-    );
-    await this.conNumeroAutomatico((tx, numero) =>
-      this.guardarNuevo(tx, numero, dto, session, personal, enlazar, inicio),
-    );
+      const enlazar = pendientes.map((card) => card.id);
+      const inicio = new Date(
+        Math.min(...pendientes.map((card) => card.fecha.getTime())),
+      );
+      if (dto.numero != null) {
+        const numeroPapel = dto.numero;
+        await this.prisma.$transaction((tx) =>
+          this.guardarNuevo(
+            tx,
+            numeroPapel,
+            dto,
+            session,
+            personal,
+            enlazar,
+            inicio,
+            fotoKey,
+          ),
+        );
+      } else {
+        await this.conNumeroAutomatico((tx, numero) =>
+          this.guardarNuevo(
+            tx,
+            numero,
+            dto,
+            session,
+            personal,
+            enlazar,
+            inicio,
+            fotoKey,
+          ),
+        );
+      }
+    } catch (error) {
+      // La foto reclamada es de este intento: si el insert no entró, se suelta.
+      if (fotoKey) await this.storage.deleteBestEffort(fotoKey);
+      // Otro se llevó el N° justo entre el chequeo y el insert.
+      if (dto.numero != null && isUniqueViolationOn(error, 'numero')) {
+        await this.assertNumeroLibre(dto.numero);
+        throw new ConflictException({
+          message: `El N° de informe ${dto.numero} ya está registrado.`,
+          code: ERROR_CODES.NUMERO_EN_USO,
+        });
+      }
+      throw error;
+    }
 
     const creado = await this.findRecord(dto.id);
     // Recién creado en la tx de arriba: solo falta si alguien lo borró entre
@@ -406,6 +454,7 @@ export class InformesTemporalesService {
     personal: InformePersonal[],
     enlazar: string[],
     inicio: Date,
+    fotoKey: string | null,
   ): Promise<void> {
     const userId = session.user.id;
     await tx.informeTemporal.create({
@@ -424,6 +473,7 @@ export class InformesTemporalesService {
         supervisorNombre: session.user.name?.trim() || session.user.email,
         inicio,
         fin: new Date(),
+        fotoKey,
       },
     });
     // Solo las que siguen sin informe: si otro envío concurrente ya se

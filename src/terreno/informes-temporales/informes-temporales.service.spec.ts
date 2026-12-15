@@ -43,6 +43,8 @@ describe('InformesTemporalesService.create', () => {
     [string, Record<string, unknown>, unknown, unknown]
   >();
   const sign = jest.fn();
+  const claimTmp = jest.fn();
+  const deleteBestEffort = jest.fn();
 
   /** Tarjetas pendientes (abiertas) del supervisor temporal. */
   const pendientes = [
@@ -131,7 +133,10 @@ describe('InformesTemporalesService.create', () => {
         InformesTemporalesService,
         { provide: PrismaService, useValue: prisma },
         { provide: ShiftsService, useValue: { closeCard } },
-        { provide: StorageService, useValue: { sign } },
+        {
+          provide: StorageService,
+          useValue: { sign, claimTmp, deleteBestEffort },
+        },
         { provide: ChangeLogService, useValue: {} },
       ],
     }).compile();
@@ -148,8 +153,101 @@ describe('InformesTemporalesService.create', () => {
     );
     closeCard.mockResolvedValue({});
     sign.mockResolvedValue('https://storage.local/signed/x.jpg');
+    claimTmp.mockResolvedValue('trabajo-extra-photo/sup_t1/r.jpg');
     prisma.$queryRaw.mockReset().mockResolvedValue([{ numero: 1 }]);
     prisma.informeTemporal.count.mockReset().mockResolvedValue(0);
+  });
+
+  it('con N° del papel y foto: los guarda tal cual, sin usar la secuencia', async () => {
+    prisma.informeTemporal.findUnique
+      .mockResolvedValueOnce(null) // idempotencia por id
+      .mockResolvedValueOnce(null) // N° libre
+      .mockResolvedValueOnce(informeRow());
+
+    await service.create(dto({ numero: 4521, fotoKey: 'tmp/r.jpg' }), session);
+
+    expect(claimTmp).toHaveBeenCalledWith(
+      'tmp/r.jpg',
+      SUP,
+      'trabajo-extra-photo',
+    );
+    const data = prisma.informeTemporal.create.mock.calls[0][0].data;
+    expect(data.numero).toBe(4521);
+    expect(data.fotoKey).toBe('trabajo-extra-photo/sup_t1/r.jpg');
+    expect(prisma.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('N° del papel ocupado: 409 NUMERO_EN_USO antes de cerrar tarjetas o reclamar la foto', async () => {
+    prisma.informeTemporal.findUnique
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        supervisorNombre: 'Otro',
+        fecha: new Date('2026-11-20T00:00:00.000Z'),
+      });
+
+    await expect(
+      service.create(dto({ numero: 4521, fotoKey: 'tmp/r.jpg' }), session),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { code: 'NUMERO_EN_USO' },
+    });
+    expect(closeCard).not.toHaveBeenCalled();
+    expect(claimTmp).not.toHaveBeenCalled();
+  });
+
+  it('si el insert pierde la carrera por el N° (P2002): suelta la foto y 409 NUMERO_EN_USO', async () => {
+    prisma.informeTemporal.findUnique
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null);
+    prisma.informeTemporal.create.mockRejectedValueOnce(
+      prismaError('P2002', { target: ['numero'] }),
+    );
+
+    await expect(
+      service.create(dto({ numero: 4521, fotoKey: 'tmp/r.jpg' }), session),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { code: 'NUMERO_EN_USO' },
+    });
+    expect(deleteBestEffort).toHaveBeenCalledWith(
+      'trabajo-extra-photo/sup_t1/r.jpg',
+    );
+  });
+
+  it('reclama la foto ANTES de cerrar tarjetas: si falla, no se cierra nada', async () => {
+    prisma.informeTemporal.findUnique.mockResolvedValueOnce(null);
+    claimTmp.mockRejectedValueOnce(new Error('TMP_KEY_EXPIRED'));
+
+    await expect(
+      service.create(dto({ fotoKey: 'tmp/r.jpg' }), session),
+    ).rejects.toThrow('TMP_KEY_EXPIRED');
+    expect(closeCard).not.toHaveBeenCalled();
+  });
+
+  it('si falla el cierre de una tarjeta tras reclamar la foto, la suelta', async () => {
+    prisma.informeTemporal.findUnique.mockResolvedValueOnce(null);
+    closeCard.mockRejectedValueOnce(new Error('boom'));
+
+    await expect(
+      service.create(dto({ fotoKey: 'tmp/r.jpg' }), session),
+    ).rejects.toThrow('boom');
+    expect(deleteBestEffort).toHaveBeenCalledWith(
+      'trabajo-extra-photo/sup_t1/r.jpg',
+    );
+  });
+
+  it('sin N° ni foto (app vieja): N° automático y fotoKey null', async () => {
+    prisma.informeTemporal.findUnique
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(informeRow());
+
+    await service.create(dto(), session);
+
+    expect(claimTmp).not.toHaveBeenCalled();
+    expect(
+      prisma.informeTemporal.create.mock.calls[0][0].data.fotoKey,
+    ).toBeNull();
   });
 
   it('el N° automático se salta los que ya tomó un informe subido después', async () => {

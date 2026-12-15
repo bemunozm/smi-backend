@@ -37,6 +37,20 @@ describe('CreateInformeTemporalDto', () => {
     expect(await validate(dto, estricto)).toHaveLength(0);
   });
 
+  it('acepta numero y fotoKey opcionales', async () => {
+    const dto = plainToInstance(
+      CreateInformeTemporalDto,
+      base({ numero: 4521, fotoKey: 'tmp/abc.jpg' }),
+    );
+    expect(await validate(dto, estricto)).toHaveLength(0);
+  });
+
+  it.each([0, -1, 1.5, 1_000_001, '12'])('rechaza numero %p', async (n) => {
+    const dto = plainToInstance(CreateInformeTemporalDto, base({ numero: n }));
+    const errores = await validate(dto, estricto);
+    expect(errores.map((e) => e.property)).toContain('numero');
+  });
+
   it('rechaza cierres vacío', async () => {
     const dto = plainToInstance(
       CreateInformeTemporalDto,
