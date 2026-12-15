@@ -5,12 +5,15 @@ import {
   IsArray,
   IsEmpty,
   IsIn,
+  IsInt,
   IsNotEmpty,
   IsOptional,
   IsString,
   IsUUID,
   Matches,
+  Max,
   MaxLength,
+  Min,
   ValidateNested,
 } from 'class-validator';
 
@@ -71,6 +74,21 @@ export class CreateInformeTemporalDto {
    * idempotente (se relee por este id en vez de crear otro). */
   @IsUUID()
   id!: string;
+
+  /** N° del report en papel (opcional por compatibilidad con apps viejas):
+   * si viene tiene que estar libre (409 `NUMERO_EN_USO`); si no, lo asigna el
+   * sistema. */
+  @IsOptional()
+  @IsInt({ message: 'El N° del informe es un número entero.' })
+  @Min(1, { message: 'El N° del informe tiene que ser mayor que 0.' })
+  @Max(1_000_000)
+  numero?: number;
+
+  /** Foto del report en papel (opcional): key `tmp/` de `POST /api/files`. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  fotoKey?: string;
 
   @IsDateOnly()
   fecha!: string;
