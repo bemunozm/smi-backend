@@ -1,7 +1,8 @@
 /**
  * Reporte de salida de turno: genera el
  * PDF con pdfmake, lo sube a storage privado y crea la fila `ShiftExitReport`
- * — idempotente por `dto.id` (UUID del cliente), mismo estilo que
+ * — idempotente por `dto.id` (UUID del cliente) y UN reporte por turno (los
+ * reenvíos con tarjetas nuevas actualizan la fila; ver `create`), mismo estilo que
  * `ShiftsService.openCard`/`closeCard` (ver el comentario de cabecera de
  * `shifts.service.ts` sobre por qué el P2002 se maneja FUERA de la tx: acá no
  * hay `$transaction` porque el `create` de la fila es la única escritura, así
@@ -11,13 +12,12 @@
 import {
   ConflictException,
   ForbiddenException,
-  HttpException,
-  HttpStatus,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { EquipmentClass, Prisma } from '@prisma/client';
+import type { ShiftExitReport } from '@prisma/client';
 import type { UserSession } from '@thallesp/nestjs-better-auth';
 
 import { ROLES, sessionHasRole } from '../auth/roles';
@@ -68,6 +68,18 @@ export interface ShiftReportListItem {
   emailStatus: string;
   fileName: string;
   createdAt: string;
+  /** Última actualización del reporte (reenvío con tarjetas nuevas). */
+  updatedAt: string;
+  /** Cantidad de envíos fusionados en este reporte (1 = sin actualizar). */
+  sendCount: number;
+}
+
+/** Resultado de la tx de `create`: la fila, el evento a emitir tras el commit
+ * (null = replay / sin tarjetas nuevas) y el PDF anterior a borrar. */
+interface CreateOutcome {
+  report: ShiftExitReport;
+  event: { updated: boolean } | null;
+  replacedFileKey?: string;
 }
 
 export interface ShiftReportResponse {
@@ -77,12 +89,20 @@ export interface ShiftReportResponse {
   cardCount: number;
   requestedAt: Date;
   createdAt: Date;
+  updatedAt: Date;
+  sendCount: number;
   emailStatus: ShiftExitReportEmailStatus;
   /** Ids de `cardIds` que llegaron en la request pero NO se encontraron para
    * este turno (offline: pueden estar encoladas en el outbox del
    * dispositivo). El PDF se genera igual con las que SÍ se encontraron. */
   missingCardIds: string[];
+  /** `created` = primer reporte del turno; `updated` = se regeneró el PDF con
+   * tarjetas nuevas; `unchanged` = replay idempotente o sin tarjetas nuevas.
+   * No se persiste. */
+  outcome: ShiftReportOutcome;
 }
+
+export type ShiftReportOutcome = 'created' | 'updated' | 'unchanged';
 
 /** Adjunto de correo del reporte de salida — `NotificationsListener` lo pide
  * por `reportId` en vez de leer storage directamente: el listener no debe
@@ -93,13 +113,10 @@ export interface ShiftReportAttachment {
   contentType: string;
 }
 
-// Tope de reportes por turno en una ventana — cada reporte genera un PDF
-// (CPU) + sube al bucket + potencialmente
-// dispara correos a ADMIN y a los destinatarios externos, así que un loop
-// (bug de cliente o abuso deliberado) reenviando el mismo turno sin id
-// repetido puede generar un aluvión de PDFs y correos.
-export const REPORT_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000; // 10 minutos
-export const REPORT_RATE_LIMIT_MAX_PER_WINDOW = 3;
+// Sin tope de reportes por ventana: ya no se crean filas por envío. Una
+// regeneración (PDF + correo) solo ocurre si el envío trae tarjetas NUEVAS
+// del turno, y esas tarjetas las crea el supervisor autenticado (un loop que
+// reenvía lo mismo cae en «sin tarjetas nuevas» y no genera nada).
 
 // El nombre del supervisor (`session.user.name`) viaja sin más validación
 // que la de Better Auth hacia el PDF y el asunto/cuerpo del correo — un
@@ -107,6 +124,8 @@ export const REPORT_RATE_LIMIT_MAX_PER_WINDOW = 3;
 // layout del PDF o el asunto del correo. 120 (no un valor más chico): mismo
 // tope que `CreateUserDto.name`/`CreateOperatorDto.name`.
 const SUPERVISOR_NAME_MAX_LENGTH = 120;
+
+const SUBMISSION_IDS_MAX = 50;
 
 function round2(value: number): number {
   return Math.round(value * 100) / 100;
@@ -154,30 +173,17 @@ export class ShiftReportsService {
     const now = new Date();
     const { at: requestedAt } = resolveCapturedAt(dto.requestedAt, now);
 
-    const existing = await this.prisma.shiftExitReport.findUnique({
-      where: { id: dto.id },
-      omit: { createdById: false },
-    });
+    const existing = await this.findBySubmissionId(this.prisma, dto.id);
     if (existing) {
-      if (existing.createdById !== session.user.id) {
-        throw new ConflictException({
-          message: 'Ya existe un reporte con ese id de otro supervisor',
-          code: ERROR_CODES.ID_CONFLICT,
-        });
-      }
       // Reintento de la MISMA request (offline) — se devuelve tal cual, SIN
       // generar un PDF nuevo ni emitir el evento de nuevo, y SIN pasar por
-      // la ventana de fechas ni el rate limit de abajo (un replay legítimo
-      // puede llegar días después del turno original, o ser el 4to intento
-      // del MISMO id tras un 429 — ninguno de los dos debe bloquearlo).
-      return this.shape(
-        existing,
-        await this.computeMissingCardIds(existing.shiftId, dto.cardIds),
-      );
+      // la ventana de fechas de abajo (un replay legítimo puede llegar días
+      // después del turno original).
+      return this.replay(existing, dto, session);
     }
 
     // Ventana razonable de `shiftDate` — DESPUÉS del replay (ver comentario
-    // de arriba), sobre una request que SÍ va a crear un reporte nuevo.
+    // de arriba), sobre una request que SÍ puede crear/actualizar un reporte.
     assertShiftDateWithinWindow(dto.shiftDate, now);
 
     const shift = await this.prisma.shift.findUnique({
@@ -213,43 +219,6 @@ export class ShiftReportsService {
     const foundIds = new Set(cards.map((card) => card.id));
     const missingCardIds = dto.cardIds.filter((id) => !foundIds.has(id));
 
-    // Reporte repetido: si el último reporte del turno ya incluye todos estos
-    // equipos (ninguno se abrió después de pedirlo), se devuelve ese en vez de
-    // generar otro PDF y otro correo. Pasaba cuando la app no alcanzaba a ver
-    // el reporte recién enviado y el supervisor volvía a enviarlo: la
-    // administración recibía duplicados y el 4.º chocaba con el tope de abajo.
-    // Va ANTES del tope para que un repetido nunca quede rechazado.
-    const latest = await this.prisma.shiftExitReport.findFirst({
-      where: { shiftId: shift.id },
-      orderBy: { requestedAt: 'desc' },
-    });
-    if (latest && cards.every((card) => card.fecha <= latest.requestedAt)) {
-      return this.shape(latest, missingCardIds);
-    }
-
-    // Tope de reportes NUEVOS por turno en una ventana — DESPUÉS del replay
-    // (un reintento del mismo id nunca cuenta ni se limita) y DESPUÉS de
-    // resolver el turno (necesita
-    // `shift.id`), ANTES de renderizar el PDF (el trabajo caro).
-    const recentReportsCount = await this.prisma.shiftExitReport.count({
-      where: {
-        shiftId: shift.id,
-        createdAt: {
-          gte: new Date(now.getTime() - REPORT_RATE_LIMIT_WINDOW_MS),
-        },
-      },
-    });
-    if (recentReportsCount >= REPORT_RATE_LIMIT_MAX_PER_WINDOW) {
-      throw new HttpException(
-        {
-          message:
-            'Demasiados reportes seguidos para este turno. Espera unos minutos.',
-          code: ERROR_CODES.REPORT_RATE_LIMITED,
-        },
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
-    }
-
     // `session.user.name` viaja sin más límite que el de Better Auth hacia
     // el PDF y hacia el asunto/cuerpo del correo (vía el evento de abajo) —
     // se trunca UNA vez acá y se reusa en ambos
@@ -258,6 +227,193 @@ export class ShiftReportsService {
       session.user.name,
       SUPERVISOR_NAME_MAX_LENGTH,
     );
+
+    // Archivos subidos dentro de la tx: si la tx falla se borran (best-effort).
+    const uploadedKeys: string[] = [];
+    let outcome: CreateOutcome;
+    try {
+      outcome = await this.prisma.$transaction(
+        (tx) =>
+          this.createOrUpdateLocked(tx, {
+            dto,
+            session,
+            shiftId: shift.id,
+            cards,
+            now,
+            requestedAt,
+            supervisorName,
+            uploadedKeys,
+          }),
+        // El lock se mantiene durante el PDF + la subida (ver docstring de
+        // `createOrUpdateLocked`): se amplía el timeout por defecto (5 s).
+        { maxWait: 10_000, timeout: 45_000 },
+      );
+    } catch (error: unknown) {
+      await Promise.all(
+        uploadedKeys.map((key) => this.storage.deleteBestEffort(key)),
+      );
+
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        // Carrera: otra request con el MISMO id (en otro turno, ya que dentro
+        // del mismo turno el lock las serializa) ya ganó. Se relee y se
+        // devuelve tal cual, o 409 si resulta ser de otro usuario.
+        const race = await this.findBySubmissionId(this.prisma, dto.id);
+        if (race) return this.replay(race, dto, session);
+      }
+      throw error;
+    }
+
+    // DESPUÉS del commit — nunca antes: un
+    // fallo del listener (correo/notificación) no debe poder impedir que la
+    // fila ya persistida se devuelva al cliente.
+    const { report, event, replacedFileKey } = outcome;
+    if (replacedFileKey) {
+      await this.storage.deleteBestEffort(replacedFileKey);
+    }
+    if (event) {
+      this.eventEmitter.emit(DOMAIN_EVENTS.SHIFT_EXIT_REPORT_SENT, {
+        reportId: report.id,
+        shiftId: report.shiftId,
+        fileKey: report.fileKey,
+        fileName: report.fileName,
+        cardCount: report.cardCount,
+        supervisorName,
+        shiftDate: dto.shiftDate,
+        shiftType: dto.shiftType,
+        updated: event.updated,
+      } satisfies ShiftExitReportSentEvent);
+    }
+
+    return this.shape(
+      report,
+      missingCardIds,
+      !event ? 'unchanged' : event.updated ? 'updated' : 'created',
+    );
+  }
+
+  /**
+   * Decisión crear-vs-actualizar BAJO el lock del turno. Se toma
+   * `pg_advisory_xact_lock(hashtext(shiftId))` al inicio de la tx: dos envíos
+   * concurrentes del mismo turno se serializan y el segundo ve la fila del
+   * primero (nunca dos filas). Elección de diseño: el lock cubre TAMBIÉN la
+   * generación del PDF y la subida (en vez de «reservar → PDF → actualizar»),
+   * porque reservar exigiría una fila a medio construir visible para el
+   * listado y para `getAttachment`. Costo: una conexión y el lock retenidos
+   * unos segundos (PDF + PUT al bucket) por turno — el volumen es de un
+   * reporte por supervisor y turno, y el lock es POR TURNO, así que no
+   * bloquea a nadie más; la tx tiene timeout de 45 s como tope.
+   */
+  private async createOrUpdateLocked(
+    tx: Prisma.TransactionClient,
+    input: {
+      dto: CreateShiftReportDto;
+      session: UserSession;
+      shiftId: string;
+      cards: CardWithEquipo[];
+      now: Date;
+      requestedAt: Date;
+      supervisorName: string;
+      uploadedKeys: string[];
+    },
+  ): Promise<CreateOutcome> {
+    const { dto, session, shiftId, cards, requestedAt } = input;
+
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${shiftId}))`;
+
+    // Re-chequeo de idempotencia YA bajo el lock: un envío concurrente con el
+    // mismo id pudo haber terminado mientras esperábamos.
+    const again = await this.findBySubmissionId(tx, dto.id);
+    if (again) {
+      return { report: this.assertOwner(again, session), event: null };
+    }
+
+    const canonical = await tx.shiftExitReport.findFirst({
+      where: { shiftId },
+      orderBy: [{ requestedAt: 'desc' }, { createdAt: 'desc' }],
+    });
+
+    if (!canonical) {
+      const report = await this.renderAndStore(tx, input, cards, {
+        mode: 'create',
+      });
+      return { report, event: { updated: false } };
+    }
+
+    // Base = tarjetas que ya cubría el canónico. Con `cardIds` guardado se
+    // usa esa lista (cubre tarjetas de turnos pasados cargadas tarde, cuya
+    // `fecha` queda antes de `requestedAt`); en filas legadas (cardIds vacío)
+    // se aproxima con las pesadas del turno con `fecha <= requestedAt`.
+    const base = await tx.registroHorometro.findMany({
+      where:
+        canonical.cardIds.length > 0
+          ? {
+              id: { in: canonical.cardIds },
+              shiftId,
+              equipo: { equipmentClass: EquipmentClass.HEAVY },
+            }
+          : {
+              shiftId,
+              equipo: { equipmentClass: EquipmentClass.HEAVY },
+              fecha: { lte: canonical.requestedAt },
+            },
+      include: CARDS_INCLUDE,
+    });
+    const baseIds = new Set(
+      canonical.cardIds.length > 0 ? canonical.cardIds : base.map((c) => c.id),
+    );
+    if (cards.every((card) => baseIds.has(card.id))) {
+      // Nada que reportar: se devuelve el canónico tal cual (sin PDF, sin
+      // evento y SIN escribir): un reintento con este mismo id vuelve a caer
+      // en esta rama, así que no hace falta recordar el id.
+      return { report: canonical, event: null };
+    }
+
+    const union = new Map<string, CardWithEquipo>();
+    for (const card of [...base, ...cards]) union.set(card.id, card);
+    const allCards = [...union.values()].sort((a, b) =>
+      a.equipo.internalCode.localeCompare(b.equipo.internalCode),
+    );
+
+    const report = await this.renderAndStore(tx, input, allCards, {
+      mode: 'update',
+      canonical,
+      // Nunca retroceder: un reenvío offline viejo no debe «des-incluir»
+      // tarjetas que el canónico ya cubría.
+      requestedAt:
+        requestedAt > canonical.requestedAt
+          ? requestedAt
+          : canonical.requestedAt,
+    });
+    return {
+      report,
+      event: { updated: true },
+      replacedFileKey: canonical.fileKey,
+    };
+  }
+
+  /** Genera el PDF, lo sube y crea/actualiza la fila (dentro de la tx). */
+  private async renderAndStore(
+    tx: Prisma.TransactionClient,
+    input: {
+      dto: CreateShiftReportDto;
+      session: UserSession;
+      shiftId: string;
+      now: Date;
+      requestedAt: Date;
+      supervisorName: string;
+      uploadedKeys: string[];
+    },
+    cards: CardWithEquipo[],
+    mode:
+      | { mode: 'create' }
+      | { mode: 'update'; canonical: ShiftExitReport; requestedAt: Date },
+  ): Promise<ShiftExitReport> {
+    const { dto, session, shiftId, now, supervisorName } = input;
+    const requestedAt =
+      mode.mode === 'update' ? mode.requestedAt : input.requestedAt;
 
     const buffer = await renderPdfBuffer(
       buildShiftExitReportDocDefinition({
@@ -274,66 +430,79 @@ export class ShiftReportsService {
     const fileKey = await this.storage.putServerFile(
       'shift-exit-report',
       buffer,
-      {
-        id: dto.id,
-        date: now,
-      },
+      { id: dto.id, date: now },
     );
+    input.uploadedKeys.push(fileKey);
 
-    let report;
-    try {
-      report = await this.prisma.shiftExitReport.create({
+    if (mode.mode === 'create') {
+      return tx.shiftExitReport.create({
         data: {
           id: dto.id,
-          shiftId: shift.id,
+          shiftId,
           fileKey,
           fileName,
           cardCount: cards.length,
+          cardIds: cards.map((card) => card.id),
           requestedAt,
           createdById: session.user.id,
           emailStatus: SHIFT_EXIT_REPORT_EMAIL_STATUS_INITIAL,
         },
       });
-    } catch (error: unknown) {
-      await this.storage.deleteBestEffort(fileKey);
-
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === 'P2002'
-      ) {
-        // Carrera: otra request con el MISMO id ya ganó (reintento
-        // concurrente, offline). Se relee y se devuelve tal cual, o 409 si
-        // resulta ser de otro usuario.
-        const race = await this.prisma.shiftExitReport.findUnique({
-          where: { id: dto.id },
-          omit: { createdById: false },
-        });
-        if (race && race.createdById === session.user.id) {
-          return this.shape(race, missingCardIds);
-        }
-        throw new ConflictException({
-          message: 'Ya existe un reporte con ese id de otro supervisor',
-          code: ERROR_CODES.ID_CONFLICT,
-        });
-      }
-      throw error;
     }
+    return tx.shiftExitReport.update({
+      where: { id: mode.canonical.id },
+      data: {
+        fileKey,
+        fileName,
+        cardCount: cards.length,
+        cardIds: cards.map((card) => card.id),
+        requestedAt,
+        sendCount: { increment: 1 },
+        // Solo los últimos N ids: acota el array en turnos con muchos reenvíos.
+        submissionIds: [...mode.canonical.submissionIds, dto.id].slice(
+          -SUBMISSION_IDS_MAX,
+        ),
+        emailStatus: SHIFT_EXIT_REPORT_EMAIL_STATUS_INITIAL,
+        notifiedAt: null,
+      },
+    });
+  }
 
-    // DESPUÉS del commit — nunca antes: un
-    // fallo del listener (correo/notificación) no debe poder impedir que la
-    // fila ya persistida se devuelva al cliente.
-    this.eventEmitter.emit(DOMAIN_EVENTS.SHIFT_EXIT_REPORT_SENT, {
-      reportId: report.id,
-      shiftId: report.shiftId,
-      fileKey: report.fileKey,
-      fileName: report.fileName,
-      cardCount: report.cardCount,
-      supervisorName,
-      shiftDate: dto.shiftDate,
-      shiftType: dto.shiftType,
-    } satisfies ShiftExitReportSentEvent);
+  /** Fila cuyo id, o cuyos `submissionIds`, contienen el id de cliente. */
+  private findBySubmissionId(
+    client: Prisma.TransactionClient | PrismaService,
+    id: string,
+  ) {
+    return client.shiftExitReport.findFirst({
+      where: { OR: [{ id }, { submissionIds: { has: id } }] },
+      omit: { createdById: false },
+    });
+  }
 
-    return this.shape(report, missingCardIds);
+  private assertOwner<T extends { createdById: string }>(
+    report: T,
+    session: UserSession,
+  ): T {
+    if (report.createdById !== session.user.id) {
+      throw new ConflictException({
+        message: 'Ya existe un reporte con ese id de otro supervisor',
+        code: ERROR_CODES.ID_CONFLICT,
+      });
+    }
+    return report;
+  }
+
+  private async replay(
+    existing: ShiftExitReport,
+    dto: CreateShiftReportDto,
+    session: UserSession,
+  ): Promise<ShiftReportResponse> {
+    this.assertOwner(existing, session);
+    return this.shape(
+      existing,
+      await this.computeMissingCardIds(existing.shiftId, dto.cardIds),
+      'unchanged',
+    );
   }
 
   /**
@@ -344,13 +513,15 @@ export class ShiftReportsService {
    */
   async list(): Promise<ShiftReportListItem[]> {
     const reportes = await this.prisma.shiftExitReport.findMany({
-      orderBy: { createdAt: 'desc' },
+      orderBy: { updatedAt: 'desc' },
       select: {
         id: true,
         cardCount: true,
         emailStatus: true,
         fileName: true,
         createdAt: true,
+        updatedAt: true,
+        sendCount: true,
         shift: { select: { date: true, type: true, supervisorId: true } },
       },
     });
@@ -369,6 +540,8 @@ export class ShiftReportsService {
       emailStatus: reporte.emailStatus,
       fileName: reporte.fileName,
       createdAt: reporte.createdAt.toISOString(),
+      updatedAt: reporte.updatedAt.toISOString(),
+      sendCount: reporte.sendCount,
     }));
   }
 
@@ -495,10 +668,15 @@ export class ShiftReportsService {
   async markEmailStatus(
     reportId: string,
     status: ShiftExitReportEmailStatus,
+    fileKey: string,
   ): Promise<void> {
     await this.prisma.shiftExitReport.updateMany({
       where: {
         id: reportId,
+        // Solo si la fila sigue en el ciclo de ESTE envío: si el reporte se
+        // actualizó mientras tanto (fileKey nuevo, PENDING nuevo), un envío
+        // previo en vuelo no debe pisar el estado del ciclo nuevo.
+        fileKey,
         emailStatus: SHIFT_EXIT_REPORT_EMAIL_STATUS_INITIAL,
       },
       data: { emailStatus: status, notifiedAt: new Date() },
@@ -567,9 +745,12 @@ export class ShiftReportsService {
       cardCount: number;
       requestedAt: Date;
       createdAt: Date;
+      updatedAt: Date;
+      sendCount: number;
       emailStatus: string;
     },
     missingCardIds: string[],
+    outcome: ShiftReportOutcome,
   ): ShiftReportResponse {
     return {
       id: report.id,
@@ -578,12 +759,15 @@ export class ShiftReportsService {
       cardCount: report.cardCount,
       requestedAt: report.requestedAt,
       createdAt: report.createdAt,
+      updatedAt: report.updatedAt,
+      sendCount: report.sendCount,
       // La columna Prisma es `String` (ver `shift-exit-report-email-status.ts`);
       // este service es el ÚNICO que la escribe (`create`/`markEmailStatus`),
       // siempre con uno de los 4 valores del union, así que el cast es seguro
       // por construcción — no un `any` disfrazado.
       emailStatus: report.emailStatus as ShiftExitReportEmailStatus,
       missingCardIds,
+      outcome,
     };
   }
 }

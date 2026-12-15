@@ -14,6 +14,7 @@ describe('NotificationsListener', () => {
   const createForUser = jest.fn();
   const resolveEquipoId = jest.fn();
   const notifyRolesWithAttachment = jest.fn();
+  const deleteByTypeAndReportId = jest.fn();
   const isConfigured = jest.fn();
   const getAttachment = jest.fn();
   const markEmailStatus = jest.fn();
@@ -33,6 +34,7 @@ describe('NotificationsListener', () => {
     resolveEquipoId
       .mockReset()
       .mockImplementation((ref: string | null) => Promise.resolve(ref ?? null));
+    deleteByTypeAndReportId.mockReset().mockResolvedValue(1);
     notifyRolesWithAttachment
       .mockReset()
       .mockResolvedValue({ recipientCount: 1, allEmailsSent: true });
@@ -50,6 +52,7 @@ describe('NotificationsListener', () => {
             createForUser,
             resolveEquipoId,
             notifyRolesWithAttachment,
+            deleteByTypeAndReportId,
           },
         },
         { provide: MailService, useValue: { isConfigured } },
@@ -401,7 +404,63 @@ describe('NotificationsListener', () => {
         [PDF_ATTACHMENT],
         expect.anything(),
       );
-      expect(markEmailStatus).toHaveBeenCalledWith('report-1', 'SENT');
+      expect(markEmailStatus).toHaveBeenCalledWith(
+        'report-1',
+        'SENT',
+        EVENT.fileKey,
+      );
+    });
+
+    it('reporte nuevo: NO borra notificaciones anteriores', async () => {
+      await listener.onShiftExitReportSent(EVENT);
+
+      expect(deleteByTypeAndReportId).not.toHaveBeenCalled();
+    });
+
+    it('reporte ACTUALIZADO: reemplaza el aviso anterior del reporte y manda el correo con el PDF', async () => {
+      await listener.onShiftExitReportSent({
+        ...EVENT,
+        supervisorName: 'Johan Ibaceta',
+        shiftDate: '2026-12-09',
+        shiftType: 'NOCTURNO',
+        updated: true,
+      });
+
+      expect(deleteByTypeAndReportId).toHaveBeenCalledWith(
+        'shift.exit-report',
+        'report-1',
+      );
+      expect(deleteByTypeAndReportId.mock.invocationCallOrder[0]).toBeLessThan(
+        notifyRolesWithAttachment.mock.invocationCallOrder[0],
+      );
+      expect(notifyRolesWithAttachment).toHaveBeenCalledWith(
+        [ROLES.ADMIN],
+        expect.objectContaining({
+          titulo:
+            'Reporte de salida actualizado: Johan Ibaceta · 09-dic Nocturno · 3 equipos',
+        }),
+        [PDF_ATTACHMENT],
+        expect.anything(),
+      );
+      expect(markEmailStatus).toHaveBeenCalledWith(
+        'report-1',
+        'SENT',
+        EVENT.fileKey,
+      );
+    });
+
+    it('si getAttachment falla (PDF viejo ya borrado), no propaga y marca FAILED con el fileKey del evento (el guard de fileKey lo descarta si ya hay ciclo nuevo)', async () => {
+      getAttachment.mockRejectedValue(new Error('NoSuchKey'));
+
+      await expect(
+        listener.onShiftExitReportSent(EVENT),
+      ).resolves.toBeUndefined();
+
+      expect(markEmailStatus).toHaveBeenCalledWith(
+        'report-1',
+        'FAILED',
+        EVENT.fileKey,
+      );
     });
 
     it('sin SMTP configurado, NO pide el adjunto, igual crea la notificación in-app y marca SKIPPED', async () => {
@@ -414,7 +473,11 @@ describe('NotificationsListener', () => {
         [ROLES.ADMIN],
         expect.objectContaining({ tipo: 'shift.exit-report' }),
       );
-      expect(markEmailStatus).toHaveBeenCalledWith('report-1', 'SKIPPED');
+      expect(markEmailStatus).toHaveBeenCalledWith(
+        'report-1',
+        'SKIPPED',
+        EVENT.fileKey,
+      );
     });
 
     it('sin destinatarios (recipientCount=0), marca SKIPPED', async () => {
@@ -425,7 +488,11 @@ describe('NotificationsListener', () => {
 
       await listener.onShiftExitReportSent(EVENT);
 
-      expect(markEmailStatus).toHaveBeenCalledWith('report-1', 'SKIPPED');
+      expect(markEmailStatus).toHaveBeenCalledWith(
+        'report-1',
+        'SKIPPED',
+        EVENT.fileKey,
+      );
     });
 
     it('si algún correo falla (allEmailsSent=false con destinatarios), marca FAILED', async () => {
@@ -436,7 +503,11 @@ describe('NotificationsListener', () => {
 
       await listener.onShiftExitReportSent(EVENT);
 
-      expect(markEmailStatus).toHaveBeenCalledWith('report-1', 'FAILED');
+      expect(markEmailStatus).toHaveBeenCalledWith(
+        'report-1',
+        'FAILED',
+        EVENT.fileKey,
+      );
     });
 
     it('si algo lanza (ej. storage caído), marca FAILED y NUNCA propaga la excepción', async () => {
@@ -449,7 +520,11 @@ describe('NotificationsListener', () => {
         listener.onShiftExitReportSent(EVENT),
       ).resolves.toBeUndefined();
 
-      expect(markEmailStatus).toHaveBeenCalledWith('report-1', 'FAILED');
+      expect(markEmailStatus).toHaveBeenCalledWith(
+        'report-1',
+        'FAILED',
+        EVENT.fileKey,
+      );
       errorSpy.mockRestore();
     });
 

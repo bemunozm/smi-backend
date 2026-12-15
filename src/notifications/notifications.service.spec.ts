@@ -15,6 +15,7 @@ describe('NotificationsService', () => {
   const count = jest.fn();
   const updateMany = jest.fn();
   const create = jest.fn();
+  const deleteMany = jest.fn();
   const findUniqueUser = jest.fn();
   const sendMail = jest.fn();
   const findByRole = jest.fn();
@@ -27,6 +28,7 @@ describe('NotificationsService', () => {
     count.mockReset();
     updateMany.mockReset();
     create.mockReset();
+    deleteMany.mockReset();
     findUniqueUser.mockReset();
     sendMail.mockReset();
     findByRole.mockReset();
@@ -37,7 +39,7 @@ describe('NotificationsService', () => {
         {
           provide: PrismaService,
           useValue: {
-            notification: { findMany, count, updateMany, create },
+            notification: { findMany, count, updateMany, create, deleteMany },
             user: { findUnique: findUniqueUser },
           },
         },
@@ -304,6 +306,25 @@ describe('NotificationsService', () => {
       expect(updateMany).toHaveBeenCalledWith({
         where: { userId: 'u1', leida: false },
         data: { leida: true },
+      });
+    });
+  });
+
+  describe('deleteByTypeAndReportId', () => {
+    it('borra las notificaciones del tipo cuyo data.reportId coincide', async () => {
+      deleteMany.mockResolvedValue({ count: 2 });
+
+      const count = await service.deleteByTypeAndReportId(
+        'shift.exit-report',
+        'r1',
+      );
+
+      expect(count).toBe(2);
+      expect(deleteMany).toHaveBeenCalledWith({
+        where: {
+          tipo: 'shift.exit-report',
+          data: { path: ['reportId'], equals: 'r1' },
+        },
       });
     });
   });

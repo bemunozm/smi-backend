@@ -94,6 +94,9 @@ export interface ShiftExitReportSentEvent {
   /** `YYYY-MM-DD` — ver `src/shifts/date-only.ts`. */
   shiftDate: string;
   shiftType: string;
+  /** true = el reporte del turno ya existía y se ACTUALIZÓ (PDF nuevo con más
+   * tarjetas); `reportId` es el del reporte original. */
+  updated?: boolean;
 }
 
 /**

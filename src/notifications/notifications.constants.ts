@@ -239,9 +239,42 @@ function pluralizeEquipo(cardCount: number): string {
   return cardCount === 1 ? '1 equipo' : `${cardCount} equipos`;
 }
 
+const MESES_CORTOS = [
+  'ene',
+  'feb',
+  'mar',
+  'abr',
+  'may',
+  'jun',
+  'jul',
+  'ago',
+  'sep',
+  'oct',
+  'nov',
+  'dic',
+] as const;
+
+/** `2026-12-09` → `09-dic` (si el formato no calza, se devuelve tal cual). */
+function formatShortDate(shiftDate: string): string {
+  const match = /^\d{4}-(\d{2})-(\d{2})$/.exec(shiftDate);
+  const month = match ? MESES_CORTOS[Number(match[1]) - 1] : undefined;
+  return match && month ? `${match[2]}-${month}` : shiftDate;
+}
+
 export function buildShiftExitReportSentTemplate(
   event: ShiftExitReportSentEvent,
 ): NotificationTemplate {
+  if (event.updated) {
+    const turno = event.shiftType === 'DIURNO' ? 'Diurno' : 'Nocturno';
+    const turnoLegibleActualizado = turno.toLowerCase();
+    return {
+      tipo: DOMAIN_EVENTS.SHIFT_EXIT_REPORT_SENT,
+      titulo: `Reporte de salida actualizado: ${event.supervisorName} · ${formatShortDate(event.shiftDate)} ${turno} · ${pluralizeEquipo(event.cardCount)}`,
+      cuerpo:
+        `${event.supervisorName} actualizó el reporte de salida del turno ${turnoLegibleActualizado} ` +
+        `del ${event.shiftDate}: ahora incluye ${pluralizeEquipo(event.cardCount)}.`,
+    };
+  }
   const turnoLegible = event.shiftType === 'DIURNO' ? 'diurno' : 'nocturno';
   return {
     tipo: DOMAIN_EVENTS.SHIFT_EXIT_REPORT_SENT,

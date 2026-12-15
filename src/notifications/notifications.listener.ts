@@ -286,7 +286,11 @@ export class NotificationsListener {
     }
 
     try {
-      await this.shiftReports.markEmailStatus(event.reportId, emailStatus);
+      await this.shiftReports.markEmailStatus(
+        event.reportId,
+        emailStatus,
+        event.fileKey,
+      );
     } catch (error) {
       this.logger.error(
         `No se pudo actualizar emailStatus del reporte "${event.reportId}"`,
@@ -300,6 +304,16 @@ export class NotificationsListener {
   ): Promise<ShiftExitReportEmailStatus> {
     const template = buildShiftExitReportSentTemplate(event);
     const data = { reportId: event.reportId, shiftId: event.shiftId };
+
+    // Reporte actualizado: reemplaza la notificación in-app anterior de ESTE
+    // reporte (borra y vuelve a crear, así reaparece como no leída y sale el
+    // push) en vez de acumular un aviso por cada reenvío.
+    if (event.updated) {
+      await this.notifications.deleteByTypeAndReportId(
+        template.tipo,
+        event.reportId,
+      );
+    }
 
     if (!this.mail.isConfigured()) {
       // Sin SMTP, igual se crea la notificación in-app — solo el correo
