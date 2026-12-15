@@ -960,8 +960,11 @@ model Shift {
 /// Reporte de salida de turno (Módulo A: PDF + envío). El PK es el
 /// UUID que genera el cliente al pedir el reporte (idempotencia: reintentar
 /// con el mismo id devuelve el mismo reporte en vez de generar el PDF de
-/// nuevo). Un `Shift` puede tener MÁS de un reporte — se permite reenviar si
-/// se agregan tarjetas después del primer envío.
+/// nuevo). UN reporte por turno: si el supervisor vuelve a enviar y hay
+/// tarjetas nuevas, se ACTUALIZA la fila existente (PDF nuevo, `sendCount`+1)
+/// en vez de crear otra; los ids de cliente de esos envíos se acumulan en
+/// `submissionIds` para que sus reintentos sigan siendo idempotentes. Sin
+/// `@unique` en `shiftId`: hay duplicados históricos que no se borran.
 model ShiftExitReport {
   id      String @id
   shiftId String @map("shift_id")
@@ -982,6 +985,16 @@ model ShiftExitReport {
   /// criterio que el resto de vocabularios de Terreno en este schema.
   emailStatus String    @default("PENDING") @map("email_status")
   notifiedAt  DateTime? @map("notified_at")
+
+  /// Ids de cliente ADICIONALES fusionados en esta fila (envíos posteriores del
+  /// mismo turno). Un reintento con alguno de ellos devuelve este reporte.
+  submissionIds String[] @default([]) @map("submission_ids")
+  /// Cantidad de envíos que terminaron en este reporte (1 = nunca se actualizó).
+  sendCount     Int      @default(1) @map("send_count")
+  /// Ids de las tarjetas (`RegistroHorometro`) que incluye el PDF actual.
+  /// Vacío en filas legadas (anteriores a esta columna).
+  cardIds       String[] @default([]) @map("card_ids")
+  updatedAt     DateTime @updatedAt @map("updated_at")
 
   @@index([shiftId])
   @@map("shift_exit_report")

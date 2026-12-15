@@ -38,6 +38,12 @@ export class ShiftReportsController {
     private readonly shifts: ShiftsService,
   ) {}
 
+  /**
+   * Respuesta: la fila del reporte del turno más `outcome` (no persistido):
+   * `created` (primer reporte del turno), `updated` (se regeneró el PDF con
+   * tarjetas nuevas), `unchanged` (reintento idempotente o sin tarjetas
+   * nuevas) — para que el frontend muestre el aviso correcto.
+   */
   @Post()
   async create(
     @Body() dto: CreateShiftReportDto,

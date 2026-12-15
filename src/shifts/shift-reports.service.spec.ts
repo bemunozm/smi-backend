@@ -1,4 +1,4 @@
-import { HttpException, HttpStatus, NotFoundException } from '@nestjs/common';
+import { NotFoundException } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 
@@ -8,11 +8,7 @@ import { buildSession, prismaError } from '../common/testing/fixtures';
 import { ChangeLogService } from '../change-log/change-log.service';
 import { StorageService } from '../storage/storage.service';
 import { CreateShiftReportDto } from './dto/create-shift-report.dto';
-import {
-  REPORT_RATE_LIMIT_MAX_PER_WINDOW,
-  REPORT_RATE_LIMIT_WINDOW_MS,
-  ShiftReportsService,
-} from './shift-reports.service';
+import { ShiftReportsService } from './shift-reports.service';
 
 jest.mock('./pdf/pdf-renderer', () => ({
   renderPdfBuffer: jest.fn(),
@@ -76,11 +72,13 @@ describe('ShiftReportsService', () => {
       findFirst: jest.fn(),
       findMany: jest.fn(),
       create: jest.fn(),
+      update: jest.fn(),
       count: jest.fn(),
       updateMany: jest.fn(),
       delete: jest.fn(),
     },
     $transaction: jest.fn(),
+    $executeRaw: jest.fn(),
     shift: { findUnique: jest.fn() },
     registroHorometro: { findMany: jest.fn() },
     // `shift.supervisorId` es soft ref a `user.id`: el nombre se resuelve en lote.
@@ -94,6 +92,9 @@ describe('ShiftReportsService', () => {
     getObjectBuffer: jest.fn(),
   };
   const eventEmitter = { emit: jest.fn() };
+  // Colas/fixtures de `findFirst` (ver beforeEach).
+  let byId: Array<Record<string, unknown> | null> = [];
+  let canonicalRow: Record<string, unknown> | null = null;
   const changeLog = { record: jest.fn() };
 
   const SHIFT = {
@@ -114,6 +115,22 @@ describe('ShiftReportsService', () => {
     equipo: { internalCode: 'EX-001', type: 'Excavadora' },
   };
 
+  const REPORT_ROW = {
+    id: 'r1',
+    shiftId: 'shift_1',
+    fileKey: 'reports/shift-exit/2026/09/r1.pdf',
+    fileName: 'reporte-salida-2026-09-28-diurno.pdf',
+    cardCount: 1,
+    requestedAt: new Date('2026-09-28T12:05:00.000Z'),
+    createdAt: new Date('2026-09-28T12:05:01.000Z'),
+    updatedAt: new Date('2026-09-28T12:05:01.000Z'),
+    sendCount: 1,
+    submissionIds: [] as string[],
+    cardIds: [] as string[],
+    createdById: 'sup_1',
+    emailStatus: 'SENT',
+  };
+
   beforeEach(async () => {
     jest.clearAllMocks();
     const mod = await Test.createTestingModule({
@@ -131,11 +148,19 @@ describe('ShiftReportsService', () => {
     prisma.$transaction.mockImplementation(
       (fn: (tx: typeof prisma) => Promise<unknown>) => fn(prisma),
     );
-    // Sin reportes recientes por defecto — los tests del rate limit lo
-    // sobreescriben.
-    prisma.shiftExitReport.count.mockResolvedValue(0);
-    // Sin reportes previos del turno por defecto (los de «repetido» lo pisan).
-    prisma.shiftExitReport.findFirst.mockResolvedValue(null);
+    prisma.$executeRaw.mockResolvedValue(1);
+    // `findFirst` sirve a dos consultas: la de idempotencia (where.OR por id /
+    // submissionIds) y la del reporte canónico del turno (where.shiftId).
+    byId = [];
+    canonicalRow = null;
+    prisma.shiftExitReport.findFirst.mockImplementation(
+      ({ where }: { where: { OR?: unknown } }) =>
+        Promise.resolve(where.OR ? (byId.shift() ?? null) : canonicalRow),
+    );
+    prisma.shiftExitReport.update.mockImplementation(
+      ({ data }: { data: Record<string, unknown> }) =>
+        Promise.resolve({ ...REPORT_ROW, ...(canonicalRow ?? {}), ...data }),
+    );
     prisma.shift.findUnique.mockResolvedValue(SHIFT);
     prisma.registroHorometro.findMany.mockResolvedValue([CARD]);
     mockedRenderPdfBuffer.mockResolvedValue(Buffer.from('%PDF-1.4'));
@@ -157,6 +182,8 @@ describe('ShiftReportsService', () => {
       emailStatus: 'SENT',
       fileName: `reporte-${id}.pdf`,
       createdAt: new Date('2026-10-21T18:00:00.000Z'),
+      updatedAt: new Date('2026-10-21T19:00:00.000Z'),
+      sendCount: 2,
       shift: {
         date: new Date('2026-10-21T00:00:00.000Z'),
         type: 'DIURNO',
@@ -183,6 +210,8 @@ describe('ShiftReportsService', () => {
           emailStatus: 'SENT',
           fileName: 'reporte-r2.pdf',
           createdAt: '2026-10-21T18:00:00.000Z',
+          updatedAt: '2026-10-21T19:00:00.000Z',
+          sendCount: 2,
         },
         expect.objectContaining({ id: 'r1', supervisor: null }),
       ]);
@@ -205,6 +234,45 @@ describe('ShiftReportsService', () => {
         shiftId: 'shift_1',
         equipo: { equipmentClass: 'HEAVY' },
       });
+    });
+
+    it('outcome: created en el primer envío, unchanged en replay idempotente', async () => {
+      const first = await service.create(baseDto(), buildSession('sup_1'));
+      expect(first.outcome).toBe('created');
+
+      byId = [REPORT_ROW];
+      const replay = await service.create(baseDto(), buildSession('sup_1'));
+      expect(replay.outcome).toBe('unchanged');
+    });
+
+    it('submissionIds se acota a los últimos 50 ids al actualizar', async () => {
+      const old = Array.from({ length: 50 }, (_, i) => `old-${i}`);
+      canonicalRow = {
+        ...REPORT_ROW,
+        submissionIds: old,
+        requestedAt: new Date('2026-09-28T11:00:00.000Z'),
+      };
+      prisma.registroHorometro.findMany
+        .mockResolvedValueOnce([CARD])
+        .mockResolvedValueOnce([]);
+
+      await service.create(baseDto({ id: 'nuevo' }), buildSession('sup_1'));
+
+      const [{ data }] = prisma.shiftExitReport.update.mock.calls[0] as [
+        { data: { submissionIds: string[] } },
+      ];
+      expect(data.submissionIds).toHaveLength(50);
+      expect(data.submissionIds[49]).toBe('nuevo');
+      expect(data.submissionIds[0]).toBe('old-1');
+    });
+
+    it('el primer envío guarda cardIds con las tarjetas del PDF', async () => {
+      await service.create(baseDto(), buildSession('sup_1'));
+
+      const [{ data }] = prisma.shiftExitReport.create.mock.calls[0] as [
+        { data: { cardIds: string[] } },
+      ];
+      expect(data.cardIds).toEqual([CARD.id]);
     });
 
     it('genera el PDF, sube al storage, crea la fila y emite el evento DESPUÉS del commit', async () => {
@@ -244,17 +312,7 @@ describe('ShiftReportsService', () => {
 
     it('reintento idempotente (mismo id, mismo dueño): NO genera PDF ni emite evento', async () => {
       const session = buildSession('sup_1');
-      prisma.shiftExitReport.findUnique.mockResolvedValue({
-        id: 'r1',
-        shiftId: 'shift_1',
-        fileKey: 'reports/shift-exit/2026/09/r1.pdf',
-        fileName: 'reporte-salida-2026-09-28-diurno.pdf',
-        cardCount: 1,
-        requestedAt: new Date(),
-        createdAt: new Date(),
-        createdById: 'sup_1',
-        emailStatus: 'SENT',
-      });
+      byId = [REPORT_ROW];
       prisma.registroHorometro.findMany.mockResolvedValue([{ id: CARD.id }]);
 
       const res = await service.create(baseDto(), session);
@@ -263,24 +321,39 @@ describe('ShiftReportsService', () => {
       expect(eventEmitter.emit).not.toHaveBeenCalled();
       expect(prisma.shiftExitReport.create).not.toHaveBeenCalled();
       expect(res.id).toBe('r1');
+      expect(res.sendCount).toBe(1);
       expect(res.missingCardIds).toEqual([]);
     });
 
-    it('id existente de OTRO usuario -> 409 ID_CONFLICT', async () => {
-      const session = buildSession('sup_1');
-      prisma.shiftExitReport.findUnique.mockResolvedValue({
-        id: 'r1',
-        shiftId: 'shift_1',
-        fileKey: 'k',
-        fileName: 'f.pdf',
-        cardCount: 1,
-        requestedAt: new Date(),
-        createdAt: new Date(),
-        createdById: 'otro-supervisor',
-        emailStatus: 'SENT',
-      });
+    it('idempotencia por submissionIds: un id fusionado antes devuelve el reporte sin PDF ni evento', async () => {
+      byId = [{ ...REPORT_ROW, submissionIds: [baseDto().id], sendCount: 2 }];
+      prisma.registroHorometro.findMany.mockResolvedValue([{ id: CARD.id }]);
 
-      await expect(service.create(baseDto(), session)).rejects.toMatchObject({
+      const res = await service.create(baseDto(), buildSession('sup_1'));
+
+      expect(prisma.shiftExitReport.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            OR: [
+              { id: baseDto().id },
+              { submissionIds: { has: baseDto().id } },
+            ],
+          },
+        }),
+      );
+      expect(res.id).toBe('r1');
+      expect(res.sendCount).toBe(2);
+      expect(mockedRenderPdfBuffer).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+      expect(prisma.shiftExitReport.update).not.toHaveBeenCalled();
+    });
+
+    it('id existente de OTRO usuario -> 409 ID_CONFLICT', async () => {
+      byId = [{ ...REPORT_ROW, createdById: 'otro-supervisor' }];
+
+      await expect(
+        service.create(baseDto(), buildSession('sup_1')),
+      ).rejects.toMatchObject({
         response: { code: 'ID_CONFLICT' },
       });
       expect(mockedRenderPdfBuffer).not.toHaveBeenCalled();
@@ -320,20 +393,12 @@ describe('ShiftReportsService', () => {
     it('P2002 al crear (carrera con el mismo id, mismo dueño): descarta el PDF nuevo y devuelve la fila existente', async () => {
       const session = buildSession('sup_1');
       prisma.shiftExitReport.create.mockRejectedValue(prismaError('P2002'));
-      // Segunda llamada a findUnique (dentro del catch) trae la fila ganadora.
-      prisma.shiftExitReport.findUnique
-        .mockResolvedValueOnce(null) // chequeo inicial de idempotencia
-        .mockResolvedValueOnce({
-          id: '11111111-1111-4111-8111-111111111111',
-          shiftId: 'shift_1',
-          fileKey: 'reports/shift-exit/2026/09/winner.pdf',
-          fileName: 'reporte-salida-2026-09-28-diurno.pdf',
-          cardCount: 1,
-          requestedAt: new Date(),
-          createdAt: new Date(),
-          createdById: 'sup_1',
-          emailStatus: 'PENDING',
-        });
+      // 1ª: chequeo inicial (null); 2ª: dentro del lock (null); 3ª: tras el P2002.
+      byId = [
+        null,
+        null,
+        { ...REPORT_ROW, id: '11111111-1111-4111-8111-111111111111' },
+      ];
 
       const res = await service.create(baseDto(), session);
 
@@ -348,19 +413,7 @@ describe('ShiftReportsService', () => {
     it('P2002 al crear pero la fila ganadora es de OTRO usuario -> 409 ID_CONFLICT', async () => {
       const session = buildSession('sup_1');
       prisma.shiftExitReport.create.mockRejectedValue(prismaError('P2002'));
-      prisma.shiftExitReport.findUnique
-        .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce({
-          id: '11111111-1111-4111-8111-111111111111',
-          shiftId: 'shift_1',
-          fileKey: 'k',
-          fileName: 'f.pdf',
-          cardCount: 1,
-          requestedAt: new Date(),
-          createdAt: new Date(),
-          createdById: 'otro-supervisor',
-          emailStatus: 'PENDING',
-        });
+      byId = [null, null, { ...REPORT_ROW, createdById: 'otro-supervisor' }];
 
       await expect(service.create(baseDto(), session)).rejects.toMatchObject({
         response: { code: 'ID_CONFLICT' },
@@ -385,7 +438,7 @@ describe('ShiftReportsService', () => {
       await expect(
         service.create(dto, buildSession('sup_1')),
       ).rejects.toMatchObject({ response: { code: 'INVALID_CAPTURE_TIME' } });
-      expect(prisma.shiftExitReport.findUnique).not.toHaveBeenCalled();
+      expect(prisma.shiftExitReport.findFirst).not.toHaveBeenCalled();
     });
 
     it('shiftDate de más de 30 días de antigüedad se rechaza con INVALID_SHIFT_DATE, ANTES de buscar el turno', async () => {
@@ -396,124 +449,173 @@ describe('ShiftReportsService', () => {
       expect(prisma.shift.findUnique).not.toHaveBeenCalled();
     });
 
-    describe('reporte repetido (los mismos equipos ya informados)', () => {
-      const ULTIMO = {
-        id: 'r_previo',
-        shiftId: 'shift_1',
-        fileKey: 'reports/shift-exit/2026/09/r_previo.pdf',
-        fileName: 'reporte-salida-2026-09-28-diurno.pdf',
-        cardCount: 1,
-        // Pedido DESPUÉS de abrir la tarjeta (12:00): ya la incluye.
-        requestedAt: new Date('2026-09-28T12:05:00.000Z'),
-        createdAt: new Date('2026-09-28T12:05:01.000Z'),
-        emailStatus: 'SENT',
-      };
+    it('serializa por turno: toma pg_advisory_xact_lock ANTES de decidir crear/actualizar', async () => {
+      await service.create(baseDto(), buildSession('sup_1'));
 
-      it('devuelve el último reporte del turno: sin PDF, sin correo y sin fila nueva', async () => {
-        prisma.shiftExitReport.findFirst.mockResolvedValue(ULTIMO);
-
-        const res = await service.create(baseDto(), buildSession('sup_1'));
-
-        expect(res.id).toBe('r_previo');
-        expect(mockedRenderPdfBuffer).not.toHaveBeenCalled();
-        expect(eventEmitter.emit).not.toHaveBeenCalled();
-        expect(prisma.shiftExitReport.create).not.toHaveBeenCalled();
-        expect(prisma.shiftExitReport.findFirst).toHaveBeenCalledWith({
-          where: { shiftId: 'shift_1' },
-          orderBy: { requestedAt: 'desc' },
-        });
-      });
-
-      it('aunque el turno esté en el tope, un repetido no se rechaza', async () => {
-        prisma.shiftExitReport.findFirst.mockResolvedValue(ULTIMO);
-        prisma.shiftExitReport.count.mockResolvedValue(
-          REPORT_RATE_LIMIT_MAX_PER_WINDOW,
-        );
-
-        await expect(
-          service.create(baseDto(), buildSession('sup_1')),
-        ).resolves.toMatchObject({
-          id: 'r_previo',
-        });
-      });
-
-      it('con un equipo abierto DESPUÉS del último reporte, genera uno nuevo', async () => {
-        prisma.shiftExitReport.findFirst.mockResolvedValue({
-          ...ULTIMO,
-          requestedAt: new Date('2026-09-28T11:00:00.000Z'),
-        });
-
-        const res = await service.create(baseDto(), buildSession('sup_1'));
-
-        expect(res.id).toBe(baseDto().id);
-        expect(prisma.shiftExitReport.create).toHaveBeenCalledTimes(1);
-        expect(mockedRenderPdfBuffer).toHaveBeenCalledTimes(1);
-      });
+      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+      expect(prisma.$executeRaw).toHaveBeenCalledTimes(1);
+      const lockOrder = prisma.$executeRaw.mock.invocationCallOrder[0];
+      const canonicalOrder =
+        prisma.shiftExitReport.findFirst.mock.invocationCallOrder[1];
+      expect(lockOrder).toBeLessThan(canonicalOrder);
     });
 
-    describe('rate limit de reportes por turno', () => {
-      it(`el ${REPORT_RATE_LIMIT_MAX_PER_WINDOW + 1}º reporte NUEVO en la ventana de ${REPORT_RATE_LIMIT_WINDOW_MS / 60_000} min → 429 REPORT_RATE_LIMITED, sin generar el PDF`, async () => {
-        prisma.shiftExitReport.count.mockResolvedValue(
-          REPORT_RATE_LIMIT_MAX_PER_WINDOW,
+    describe('un reporte por turno: el turno ya tiene reporte', () => {
+      const NEW_ID = '99999999-9999-4999-8999-999999999999';
+      const PRIOR_CARD = {
+        ...CARD,
+        id: '44444444-4444-4444-8444-444444444444',
+        fecha: new Date('2026-09-28T10:00:00.000Z'),
+        equipo: { internalCode: 'AA-000', type: 'Cargador' },
+      };
+
+      it('sin tarjetas nuevas: devuelve el canónico sin escribir, sin PDF ni evento ni fila nueva', async () => {
+        // Fila legada (cardIds vacío): la tarjeta (12:00) es anterior al
+        // envío canónico (12:05), así que ya estaba en la base.
+        canonicalRow = REPORT_ROW;
+        prisma.registroHorometro.findMany
+          .mockResolvedValueOnce([CARD])
+          .mockResolvedValueOnce([CARD]);
+
+        const res = await service.create(
+          baseDto({ id: NEW_ID }),
+          buildSession('sup_1'),
         );
 
-        expect.assertions(4);
-        try {
-          await service.create(baseDto(), buildSession('sup_1'));
-        } catch (error: unknown) {
-          expect(error).toBeInstanceOf(HttpException);
-          expect((error as HttpException).getStatus()).toBe(
-            HttpStatus.TOO_MANY_REQUESTS,
-          );
-          expect((error as HttpException).getResponse()).toMatchObject({
-            code: 'REPORT_RATE_LIMITED',
-          });
-        }
+        expect(res.id).toBe('r1');
         expect(mockedRenderPdfBuffer).not.toHaveBeenCalled();
+        expect(storage.putServerFile).not.toHaveBeenCalled();
+        expect(eventEmitter.emit).not.toHaveBeenCalled();
+        expect(prisma.shiftExitReport.create).not.toHaveBeenCalled();
+        // No escribe nada: un reintento vuelve a caer en esta rama.
+        expect(prisma.shiftExitReport.update).not.toHaveBeenCalled();
+        expect(res.outcome).toBe('unchanged');
       });
 
-      it('por debajo del tope, no limita', async () => {
-        prisma.shiftExitReport.count.mockResolvedValue(
-          REPORT_RATE_LIMIT_MAX_PER_WINDOW - 1,
+      it('con una tarjeta posterior al canónico: ACTUALIZA la fila (no crea), regenera con la unión, borra el PDF viejo y emite updated:true', async () => {
+        canonicalRow = {
+          ...REPORT_ROW,
+          requestedAt: new Date('2026-09-28T11:00:00.000Z'),
+        };
+        // Las tarjetas previas del turno (fecha <= canónico) se re-consultan.
+        prisma.registroHorometro.findMany
+          .mockResolvedValueOnce([CARD]) // pedidas
+          .mockResolvedValueOnce([PRIOR_CARD]); // previas
+        storage.putServerFile.mockResolvedValue(
+          'reports/shift-exit/2026/09/nuevo.pdf',
         );
 
-        await expect(
-          service.create(baseDto(), buildSession('sup_1')),
-        ).resolves.toBeDefined();
+        const res = await service.create(
+          baseDto({ id: NEW_ID }),
+          buildSession('sup_1', 'SUPERVISOR', 'Ana Soto'),
+        );
+
+        expect(prisma.shiftExitReport.create).not.toHaveBeenCalled();
+        expect(mockedRenderPdfBuffer).toHaveBeenCalledTimes(1);
+        const [docDefinition] =
+          mockedBuildShiftExitReportDocDefinition.mock.calls[0];
+        expect(docDefinition.cards.map((c) => c.equipoInternalCode)).toEqual([
+          'AA-000',
+          'EX-001',
+        ]);
+
+        const [{ where, data }] = prisma.shiftExitReport.update.mock
+          .calls[0] as [
+          { where: { id: string }; data: Record<string, unknown> },
+        ];
+        expect(where).toEqual({ id: 'r1' });
+        expect(data).toMatchObject({
+          fileKey: 'reports/shift-exit/2026/09/nuevo.pdf',
+          cardCount: 2,
+          sendCount: { increment: 1 },
+          submissionIds: [NEW_ID],
+          emailStatus: 'PENDING',
+          notifiedAt: null,
+        });
+
+        expect(res.id).toBe('r1');
+        expect(res.outcome).toBe('updated');
+        expect(storage.deleteBestEffort).toHaveBeenCalledWith(
+          'reports/shift-exit/2026/09/r1.pdf',
+        );
+        expect(eventEmitter.emit).toHaveBeenCalledWith(
+          DOMAIN_EVENTS.SHIFT_EXIT_REPORT_SENT,
+          expect.objectContaining({
+            reportId: 'r1',
+            cardCount: 2,
+            updated: true,
+          }),
+        );
       });
 
-      it('el conteo se acota al turno (shiftId) y a la ventana de tiempo', async () => {
+      it('con cardIds guardado: una tarjeta de turno pasado cargada tarde (fecha <= requestedAt) pero fuera de cardIds cuenta como nueva', async () => {
+        // `fecha` (12:00) <= requestedAt (12:05), pero el reporte solo cubría PRIOR_CARD.
+        canonicalRow = { ...REPORT_ROW, cardIds: [PRIOR_CARD.id] };
+        prisma.registroHorometro.findMany
+          .mockResolvedValueOnce([CARD]) // pedidas
+          .mockResolvedValueOnce([PRIOR_CARD]); // base por cardIds
+
+        await service.create(baseDto({ id: NEW_ID }), buildSession('sup_1'));
+
+        const [baseQuery] = prisma.registroHorometro.findMany.mock.calls[1] as [
+          { where: Record<string, unknown> },
+        ];
+        expect(baseQuery.where).toMatchObject({
+          id: { in: [PRIOR_CARD.id] },
+        });
+        expect(mockedRenderPdfBuffer).toHaveBeenCalledTimes(1);
+        const [{ data }] = prisma.shiftExitReport.update.mock.calls[0] as [
+          { data: Record<string, unknown> },
+        ];
+        expect(data).toMatchObject({
+          cardCount: 2,
+          cardIds: [PRIOR_CARD.id, CARD.id],
+        });
+        expect(eventEmitter.emit).toHaveBeenCalledWith(
+          DOMAIN_EVENTS.SHIFT_EXIT_REPORT_SENT,
+          expect.objectContaining({ updated: true }),
+        );
+      });
+
+      it('con cardIds guardado y todas las pedidas ya incluidas: no regenera', async () => {
+        canonicalRow = { ...REPORT_ROW, cardIds: [CARD.id] };
+        prisma.registroHorometro.findMany
+          .mockResolvedValueOnce([CARD])
+          .mockResolvedValueOnce([CARD]);
+
+        await service.create(baseDto({ id: NEW_ID }), buildSession('sup_1'));
+
+        expect(mockedRenderPdfBuffer).not.toHaveBeenCalled();
+        expect(eventEmitter.emit).not.toHaveBeenCalled();
+      });
+
+      it('el primer envío del turno emite updated:false', async () => {
         await service.create(baseDto(), buildSession('sup_1'));
 
-        expect(prisma.shiftExitReport.count).toHaveBeenCalledWith({
-          where: {
-            shiftId: SHIFT.id,
-            createdAt: { gte: expect.any(Date) as Date },
-          },
-        });
+        expect(eventEmitter.emit).toHaveBeenCalledWith(
+          DOMAIN_EVENTS.SHIFT_EXIT_REPORT_SENT,
+          expect.objectContaining({ updated: false }),
+        );
       });
 
-      it('un reintento (replay) del MISMO id nunca se limita, aunque el turno ya esté en el tope', async () => {
-        const dto = baseDto();
-        prisma.shiftExitReport.findUnique.mockResolvedValue({
-          id: dto.id,
-          shiftId: 'shift_1',
-          fileKey: 'reports/shift-exit/2026/09/r1.pdf',
-          fileName: 'reporte.pdf',
-          cardCount: 1,
-          requestedAt: new Date(),
-          createdAt: new Date(),
-          createdById: 'sup_1',
-          emailStatus: 'SENT',
-        });
-        prisma.shiftExitReport.count.mockResolvedValue(
-          REPORT_RATE_LIMIT_MAX_PER_WINDOW + 5,
-        );
+      it('si la tx falla tras subir el PDF nuevo, lo descarta (best-effort) y NO borra el viejo', async () => {
+        canonicalRow = {
+          ...REPORT_ROW,
+          requestedAt: new Date('2026-09-28T11:00:00.000Z'),
+        };
+        prisma.registroHorometro.findMany
+          .mockResolvedValueOnce([CARD])
+          .mockResolvedValueOnce([]);
+        prisma.shiftExitReport.update.mockRejectedValue(new Error('boom'));
 
         await expect(
-          service.create(dto, buildSession('sup_1')),
-        ).resolves.toBeDefined();
-        expect(prisma.shiftExitReport.count).not.toHaveBeenCalled();
+          service.create(baseDto({ id: NEW_ID }), buildSession('sup_1')),
+        ).rejects.toThrow('boom');
+        expect(storage.deleteBestEffort).toHaveBeenCalledTimes(1);
+        expect(storage.deleteBestEffort).toHaveBeenCalledWith(
+          'reports/shift-exit/2026/09/r1.pdf',
+        );
+        expect(eventEmitter.emit).not.toHaveBeenCalled();
       });
     });
 
@@ -613,10 +715,11 @@ describe('ShiftReportsService', () => {
     it('transiciona desde PENDING al status final y setea notifiedAt', async () => {
       prisma.shiftExitReport.updateMany.mockResolvedValue({ count: 1 });
 
-      await service.markEmailStatus('r1', 'SENT');
+      await service.markEmailStatus('r1', 'SENT', 'key-1');
 
       expect(prisma.shiftExitReport.updateMany).toHaveBeenCalledWith({
-        where: { id: 'r1', emailStatus: 'PENDING' },
+        // fileKey: un envío previo en vuelo no pisa el estado del ciclo nuevo.
+        where: { id: 'r1', fileKey: 'key-1', emailStatus: 'PENDING' },
         data: { emailStatus: 'SENT', notifiedAt: expect.any(Date) as Date },
       });
     });
@@ -628,7 +731,7 @@ describe('ShiftReportsService', () => {
       prisma.shiftExitReport.updateMany.mockResolvedValue({ count: 0 });
 
       await expect(
-        service.markEmailStatus('r1', 'FAILED'),
+        service.markEmailStatus('r1', 'FAILED', 'key-1'),
       ).resolves.toBeUndefined();
     });
   });

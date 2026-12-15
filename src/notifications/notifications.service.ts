@@ -216,6 +216,21 @@ export class NotificationsService {
     };
   }
 
+  /**
+   * Borra las notificaciones de un tipo cuyo `data.reportId` coincide — usado
+   * al ACTUALIZAR un reporte de salida para reemplazar el aviso anterior en
+   * vez de duplicarlo (mismo filtro que `ShiftReportsService.remove`).
+   */
+  async deleteByTypeAndReportId(
+    tipo: string,
+    reportId: string,
+  ): Promise<number> {
+    const { count } = await this.prisma.notification.deleteMany({
+      where: { tipo, data: { path: ['reportId'], equals: reportId } },
+    });
+    return count;
+  }
+
   private async notifyRecipient(
     recipient: UserResponseDto,
     input: CreateNotificationInput,
